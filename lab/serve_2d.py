@@ -68,6 +68,7 @@ class Engine:
         from vision.cli.run import build_detector
         from vision.config.loader import load_config, load_thresholds, resolve_thresholds_path
         from vision.yolo.pipeline import ColorConfig
+        from vision.yolo.postprocess import PostprocessConfig
 
         cfg, cfg_path = load_config(config_path, ["detector.name=yolo"])
         params = dict(cfg.detector.params)
@@ -81,9 +82,11 @@ class Engine:
                                      hit_ratio_min=cfg.color.hit_ratio_min,
                                      ignore_border_px=cfg.color.ignore_border_px,
                                      min_valid_pixels=cfg.color.min_valid_pixels)
+        self.post_cfg = PostprocessConfig.from_config(getattr(cfg, "postprocess", None))
         self.params = params
         self.config_text = (f"conf={params.get('conf')};iou={params.get('iou')};"
-                            f"imgsz={params.get('imgsz')};classes={params.get('classes') or 'all'}")
+                            f"imgsz={params.get('imgsz')};classes={params.get('classes') or 'all'};"
+                            f"frag={'on' if self.post_cfg.drop_edge_fragments else 'off'}")
         weights = str(params.get("weights", ""))
         if not os.path.isfile(weights):
             raise FileNotFoundError(f"权重不存在：{weights}（相对仓库根解析）")
@@ -137,7 +140,8 @@ class Engine:
             try:
                 t0 = time.perf_counter()
                 result = process_frame(Frame(job.image, index=job.frame_id, source="http"),
-                                       self.detector, self.thresholds, self.color_cfg)
+                                       self.detector, self.thresholds, self.color_cfg,
+                                       post_cfg=self.post_cfg)
                 job.result = [d.to_dict() for d in result.detections]
                 job.infer_ms = (time.perf_counter() - t0) * 1000.0
                 with self._lock:

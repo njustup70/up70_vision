@@ -45,6 +45,7 @@ from .config.loader import (DEFAULT_THRESHOLDS, load_config, load_thresholds,
 from .config.schema import DETECTOR_DEFAULT_PARAMS, ConfigError, from_dict
 from .cli.run import build_detector
 from .yolo.pipeline import ColorConfig, process_frame
+from .yolo.postprocess import PostprocessConfig
 from .types import Frame
 
 log = get_logger("api")
@@ -137,4 +138,5 @@ def detect(image_bgr, detector: str = "blob", config=None, **params) -> list:
     # 造 Frame 而不是直接调 detector.detect()：判色族的颜色字段要靠管线填，
     # 绕过管线会得到一个"有框没颜色"的结果，与 CLI 不一致
     frame = Frame(image_bgr=image_bgr, index=0, source="api")
-    return list(process_frame(frame, model, thresholds, color_cfg).detections)
+    post_cfg = PostprocessConfig.from_config(getattr(cfg, "postprocess", None))
+    return list(process_frame(frame, model, thresholds, color_cfg, post_cfg=post_cfg).detections)

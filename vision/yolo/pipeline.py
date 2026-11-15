@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from ..logging import get_logger
 from .color_check import DEFAULT_MIN_VALID_PIXELS, judge_color, judge_top_color
+from .postprocess import PostprocessConfig, filter_detections
 from ..types import Detection, Frame, iou
 
 log = get_logger("pipeline")
@@ -129,7 +130,8 @@ def process_frame(frame: Frame,
                   detector,
                   thresholds: dict,
                   color_cfg: ColorConfig | None = None,
-                  iou_min: float = DEFAULT_IOU_MIN) -> FrameResult:
+                  iou_min: float = DEFAULT_IOU_MIN,
+                  post_cfg: PostprocessConfig | None = None) -> FrameResult:
     """检测 -> 判色 -> 与 ground truth 匹配计分。
 
     判色只对判色族的 `Detection` 做：ArUco 码是黑白图形、没有颜色语义，
@@ -160,6 +162,12 @@ def process_frame(frame: Frame,
                 log.debug("帧%d 框%s 未判出颜色：%s（最高命中率 %.2f）",
                           frame.index, det.bbox_xyxy, verdict.reason, verdict.ratio)
 
+    if post_cfg is not None:
+        before = len(detections)
+        detections = filter_detections(detections, frame.image_bgr.shape, post_cfg)
+        if len(detections) != before:
+            log.debug("帧%d 过滤掉 %d 个贴边碎片", frame.index, before - len(detections))
+
     result = FrameResult(index=frame.index, source=frame.source, detections=detections)
     if frame.has_ground_truth():
         result.truth_total = len(frame.ground_truth)
@@ -174,7 +182,8 @@ def process_frames(frames,
                    thresholds: dict,
                    color_cfg: ColorConfig | None = None,
                    iou_min: float = DEFAULT_IOU_MIN,
-                   on_result=None) -> list:
+                   on_result=None,
+                   post_cfg: PostprocessConfig | None = None) -> list:
     """对一串 Frame 跑完整管线。
 
     :param frames: 可迭代的 Frame（由 io 层提供；本模块不认识 FrameSource）
@@ -182,7 +191,8 @@ def process_frames(frames,
     """
     results = []
     for frame in frames:
-        result = process_frame(frame, detector, thresholds, color_cfg, iou_min=iou_min)
+        result = process_frame(frame, detector, thresholds, color_cfg,
+                               iou_min=iou_min, post_cfg=post_cfg)
         results.append(result)
         if on_result is not None:
             on_result(frame, result)

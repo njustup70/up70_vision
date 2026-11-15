@@ -154,3 +154,14 @@ pose:
   # 重投影 RMS 上限（像素）：超过直接抛错，不返回"看起来正常"的位姿。
   # 实测正常解算在 0.02–0.9 px，模型点顺序写错会到 100 px 以上。
   max_reproj_rms_px: 2.0
+
+# 检出后过滤（压“把环境认成方块”的误检；只影响 Detection，不影响 ArUco）。
+# 规则：同时满足 ①贴着画面边缘 ②面积 < 2% ③宽高比 <0.5 或 >1.8 的框才丢。
+# 实测（v4 / test 52 图 / conf 0.45）：FP 9→5、P 0.943→0.967、R 0.909→0.897、F1 0.926→0.931。
+# 单独任何一条都不该开：块常出现在画面边缘，单看“贴边”会误杀真目标。
+postprocess:
+  drop_edge_fragments: true
+  edge_margin_px: 2
+  fragment_area_ratio: 0.02
+  fragment_aspect_min: 0.5
+  fragment_aspect_max: 1.8

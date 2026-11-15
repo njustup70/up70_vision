@@ -155,6 +155,9 @@ def run_detection_live(args, cfg, thresholds, detector) -> int:
     """
     from ..yolo.color_check import judge_color, judge_top_color
     from ..yolo.draw import draw_detections, put_text
+    from ..yolo.postprocess import PostprocessConfig, filter_detections
+
+    post_cfg = PostprocessConfig.from_config(getattr(cfg, "postprocess", None))
 
     source = build_source(cfg.input.source,
                           camera_params=dict(vars(cfg.input.camera)),
@@ -208,7 +211,11 @@ def run_detection_live(args, cfg, thresholds, detector) -> int:
                                else judge_color(hsv, det.bbox_xyxy, thresholds, **color_kwargs))
                     det.color = verdict.name
                     det.color_ratio = verdict.ratio
-                    key = f"{det.class_name}/{verdict.name or '?'}"
+                # 判色之后再过滤：被丢掉的碎片不参与颜色统计
+                dets = filter_detections(dets, frame.image_bgr.shape, post_cfg)
+                for det in dets:
+                    is_top = str(det.class_name) == "top"
+                    key = f"{det.class_name}/{det.color or '?'}"
                     counts[key] = counts.get(key, 0) + 1
 
             canvas = draw_detections(frame.image_bgr, dets)

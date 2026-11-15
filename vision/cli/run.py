@@ -26,6 +26,7 @@ from ..config.loader import (load_config, load_thresholds,
                              resolve_thresholds_path)
 from ..config.schema import ConfigError
 from ..yolo.pipeline import ColorConfig, process_frames, summarize
+from ..yolo.postprocess import PostprocessConfig
 from ..types import is_marker
 from ..sources import build_source
 from ..logging import setup_logging
@@ -167,7 +168,9 @@ def run(argv=None) -> int:
     results: list = []
     summary: dict | None = None
     try:
-        results = process_frames(frames, detector, thresholds, color_cfg, on_result=on_result)
+        post_cfg = PostprocessConfig.from_config(getattr(cfg, "postprocess", None))
+        results = process_frames(frames, detector, thresholds, color_cfg,
+                                 on_result=on_result, post_cfg=post_cfg)
         if results:
             summary = summarize(results)
     finally:
