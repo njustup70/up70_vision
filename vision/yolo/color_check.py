@@ -24,6 +24,44 @@ SV_MAX = 255
 
 # 有效像素太少时不下结论（"看不清就报不确定"）
 DEFAULT_MIN_VALID_PIXELS = 25
+# 有效像素的两个下限（与 configs/color_thresholds.yaml 的 color: 段同义）。
+# 写成常量是为了别在几个函数签名里各写一个 40——两处一旦飘开，判色与形状检查会各用一套。
+DEFAULT_MIN_SATURATION = 40
+DEFAULT_MIN_VALUE = 40
+
+
+@dataclass
+class ColorConfig:
+    """判色门槛（来自 configs/default.yaml 的 `color` 段 / color_thresholds.yaml 的 `color:` 段）。
+
+    住在这里而不是 pipeline：判色与"框内颜色形状"用的是同一套阈值，
+    谁读它都得能 import 到，避免 `postprocess -> pipeline` 的循环依赖。
+
+    :param min_saturation: 饱和度下限，低于它的像素视为"没有颜色"（分母不算它）
+    :param min_value: 亮度下限，低于它视为"太暗"（分母不算它）
+    :param hit_ratio_min: 命中率门槛，比例（0,1]，不是百分比
+    :param ignore_border_px: 判色前把框外圈裁掉几像素（轮廓边缘常混进背景色）
+    :param min_valid_pixels: 有效像素少于这个数就不下结论
+    """
+
+    min_saturation: int = DEFAULT_MIN_SATURATION
+    min_value: int = DEFAULT_MIN_VALUE
+    hit_ratio_min: float = 0.50
+    ignore_border_px: int = 0
+    min_valid_pixels: int = DEFAULT_MIN_VALID_PIXELS
+
+    def validate(self) -> None:
+        if not 0 <= int(self.min_saturation) <= SV_MAX:
+            raise ValueError(f"color.min_saturation 必须在 0~{SV_MAX}：{self.min_saturation}")
+        if not 0 <= int(self.min_value) <= SV_MAX:
+            raise ValueError(f"color.min_value 必须在 0~{SV_MAX}：{self.min_value}")
+        if not 0.0 < float(self.hit_ratio_min) <= 1.0:
+            raise ValueError(
+                f"color.hit_ratio_min 必须在 (0, 1]（比例不是百分比）：{self.hit_ratio_min}")
+        if int(self.ignore_border_px) < 0:
+            raise ValueError(f"color.ignore_border_px 不能为负：{self.ignore_border_px}")
+        if int(self.min_valid_pixels) < 1:
+            raise ValueError(f"color.min_valid_pixels 至少为 1：{self.min_valid_pixels}")
 
 
 @dataclass
@@ -118,8 +156,8 @@ def valid_pixel_mask(hsv: np.ndarray, min_saturation: int, min_value: int) -> np
 def color_ratios(hsv: np.ndarray,
                  bbox: BBox,
                  thresholds: dict,
-                 min_saturation: int = 40,
-                 min_value: int = 40,
+                 min_saturation: int = DEFAULT_MIN_SATURATION,
+                 min_value: int = DEFAULT_MIN_VALUE,
                  ignore_border_px: int = 0) -> tuple[dict, int]:
     """算框内每种颜色的命中率。
 
@@ -174,7 +212,8 @@ TOP_AXIS_MIN_SEP = 0.12
 
 
 def _top_orientation(hsv, bbox, thresholds, min_sep: float,
-                     min_saturation=40, min_value=40, ignore_border_px=0):
+                     min_saturation=DEFAULT_MIN_SATURATION, min_value=DEFAULT_MIN_VALUE,
+                     ignore_border_px=0):
     """判断塔顶是"竖放"还是"横放"。
 
     - 竖放：红蓝上下排列（红在上 = red，蓝在上 = blue）；
@@ -269,8 +308,8 @@ def judge_top_color(hsv, bbox, thresholds, upper_fraction: float = 0.5,
 def judge_color(hsv: np.ndarray,
                 bbox: BBox,
                 thresholds: dict,
-                min_saturation: int = 40,
-                min_value: int = 40,
+                min_saturation: int = DEFAULT_MIN_SATURATION,
+                min_value: int = DEFAULT_MIN_VALUE,
                 hit_ratio_min: float = 0.50,
                 ignore_border_px: int = 0,
                 min_valid_pixels: int = DEFAULT_MIN_VALID_PIXELS) -> ColorVerdict:

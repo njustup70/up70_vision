@@ -14,37 +14,15 @@
 from dataclasses import dataclass, field
 
 from ..logging import get_logger
-from .color_check import DEFAULT_MIN_VALID_PIXELS, judge_color, judge_top_color
+# ColorConfig 现在住在 color_check（判色门槛与"框内颜色形状"共用同一份），
+# 这里原样再导出：`from vision.yolo.pipeline import ColorConfig` 的老调用不用改。
+from .color_check import ColorConfig, judge_color, judge_top_color
 from .postprocess import PostprocessConfig, filter_detections
 from ..types import Detection, Frame, iou
 
 log = get_logger("pipeline")
 
 DEFAULT_IOU_MIN = 0.5
-
-
-@dataclass
-class ColorConfig:
-    """判色参数（来自 configs/default.yaml 的 color 段）。"""
-
-    min_saturation: int = 40
-    min_value: int = 40
-    hit_ratio_min: float = 0.50
-    ignore_border_px: int = 0
-    min_valid_pixels: int = DEFAULT_MIN_VALID_PIXELS
-
-    def validate(self) -> None:
-        if not 0 <= int(self.min_saturation) <= 255:
-            raise ValueError(f"color.min_saturation 必须在 0~255：{self.min_saturation}")
-        if not 0 <= int(self.min_value) <= 255:
-            raise ValueError(f"color.min_value 必须在 0~255：{self.min_value}")
-        if not 0.0 < float(self.hit_ratio_min) <= 1.0:
-            raise ValueError(
-                f"color.hit_ratio_min 必须在 (0, 1]（比例不是百分比）：{self.hit_ratio_min}")
-        if int(self.ignore_border_px) < 0:
-            raise ValueError(f"color.ignore_border_px 不能为负：{self.ignore_border_px}")
-        if int(self.min_valid_pixels) < 1:
-            raise ValueError(f"color.min_valid_pixels 至少为 1：{self.min_valid_pixels}")
 
 
 @dataclass
@@ -132,41 +110,52 @@ def process_frame(frame: Frame,
                   color_cfg: ColorConfig | None = None,
                   iou_min: float = DEFAULT_IOU_MIN,
                   post_cfg: PostprocessConfig | None = None) -> FrameResult:
-    """检测 -> 判色 -> 与 ground truth 匹配计分。
+    """检测 -> 判色 -> 过滤 -> 与 ground truth 匹配计分。
 
     判色只对判色族的 `Detection` 做：ArUco 码是黑白图形、没有颜色语义，
     跳过它（契约 vision/docs/interface.md 第 2.2 / 3.2 节）。因此接 ArUco 检测器时
     不需要阈值表也能跑，`color_counts()` 会是空的。
+
+    HSV 一帧只转一次：判色和过滤里的"框内颜色形状"共用同一张 HSV 图。
+    本机 1280×1024 转一次 0.34 ms，容器里更慢——多转一次就是白扔一次。
     """
     cfg = color_cfg or ColorConfig()
     detections = detector.detect(frame.image_bgr)
 
     color_targets = [d for d in detections if isinstance(d, Detection)]
-    if color_targets:
+    # 过滤里的方形/调色板规则也要像素。这一帧一个框都没有时不必转：
+    # 没有东西可过滤，空场帧又很常见，省下的是整帧唯一的 cvtColor。
+    needs_hsv = bool(color_targets) or bool(
+        detections and post_cfg is not None and post_cfg.needs_pixels)
+    hsv = None
+    if needs_hsv:
         import cv2  # 局部 import：保持模块导入期不做重活
         hsv = cv2.cvtColor(frame.image_bgr, cv2.COLOR_BGR2HSV)
-        for det in color_targets:
-            # 塔顶是 红蓝上下叠放 的半砖：整框判色会被两色稀释，改判上半块
-            is_top = str(getattr(det, "class_name", "")) == "top"
-            kwargs = dict(
-                min_saturation=cfg.min_saturation, min_value=cfg.min_value,
-                hit_ratio_min=cfg.hit_ratio_min, ignore_border_px=cfg.ignore_border_px,
-                min_valid_pixels=cfg.min_valid_pixels)
-            # 塔顶红蓝上下叠放：先判上半块；判不出再看整框红蓝各占多少（mixed）
-            verdict = (judge_top_color(hsv, det.bbox_xyxy, thresholds, **kwargs)
-                       if is_top else judge_color(hsv, det.bbox_xyxy, thresholds, **kwargs))
-            det.color = verdict.name
-            det.color_ratio = verdict.ratio
-            det.valid_pixels = verdict.valid_pixels
-            if verdict.name is None:
-                log.debug("帧%d 框%s 未判出颜色：%s（最高命中率 %.2f）",
-                          frame.index, det.bbox_xyxy, verdict.reason, verdict.ratio)
+
+    for det in color_targets:
+        # 塔顶是 红蓝上下叠放 的半砖：整框判色会被两色稀释，改判上半块
+        is_top = str(getattr(det, "class_name", "")) == "top"
+        kwargs = dict(
+            min_saturation=cfg.min_saturation, min_value=cfg.min_value,
+            hit_ratio_min=cfg.hit_ratio_min, ignore_border_px=cfg.ignore_border_px,
+            min_valid_pixels=cfg.min_valid_pixels)
+        # 塔顶红蓝上下叠放：先判上半块；判不出再看整框红蓝各占多少（mixed）
+        verdict = (judge_top_color(hsv, det.bbox_xyxy, thresholds, **kwargs)
+                   if is_top else judge_color(hsv, det.bbox_xyxy, thresholds, **kwargs))
+        det.color = verdict.name
+        det.color_ratio = verdict.ratio
+        det.valid_pixels = verdict.valid_pixels
+        if verdict.name is None:
+            log.debug("帧%d 框%s 未判出颜色：%s（最高命中率 %.2f）",
+                      frame.index, det.bbox_xyxy, verdict.reason, verdict.ratio)
 
     if post_cfg is not None:
         before = len(detections)
-        detections = filter_detections(detections, frame.image_bgr.shape, post_cfg)
+        detections = filter_detections(detections, frame.image_bgr.shape, post_cfg,
+                                       hsv=hsv, thresholds=thresholds, color_cfg=cfg)
         if len(detections) != before:
-            log.debug("帧%d 过滤掉 %d 个贴边碎片", frame.index, before - len(detections))
+            log.debug("帧%d 过滤掉 %d 个框（贴边碎片/形状/调色板）",
+                      frame.index, before - len(detections))
 
     result = FrameResult(index=frame.index, source=frame.source, detections=detections)
     if frame.has_ground_truth():

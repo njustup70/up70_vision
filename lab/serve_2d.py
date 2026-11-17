@@ -86,7 +86,9 @@ class Engine:
         self.params = params
         self.config_text = (f"conf={params.get('conf')};iou={params.get('iou')};"
                             f"imgsz={params.get('imgsz')};classes={params.get('classes') or 'all'};"
-                            f"frag={'on' if self.post_cfg.drop_edge_fragments else 'off'}")
+                            f"frag={'on' if self.post_cfg.drop_edge_fragments else 'off'};"
+                            f"shape={'on' if self.post_cfg.drop_non_square_color else 'off'};"
+                            f"palette={'on' if self.post_cfg.drop_off_palette else 'off'}")
         weights = str(params.get("weights", ""))
         if not os.path.isfile(weights):
             raise FileNotFoundError(f"权重不存在：{weights}（相对仓库根解析）")

@@ -395,8 +395,14 @@ class PoseConfig:
 class PostprocessConfig:
     """检出后过滤参数（configs/default.yaml 的 `postprocess` 段）。
 
-    目前只有一条规则：丢掉"贴边 + 面积很小 + 细长"的框（背景碎片）。
-    默认值按实测（v4 / test 52 图）取：开它 FP 9→5、R 0.909→0.897、F1 0.926→0.931。
+    三条规则，各自独立开关：
+      · `drop_edge_fragments`：丢掉"贴边 + 面积很小 + 细长"的框（背景碎片）；
+      · `drop_non_square_color`：丢掉"面积小、但框内颜色不像实心方"的框（要像素）；
+      · `drop_off_palette`：丢掉"框内几乎没有阈值表颜色"的框（木色门框/橙色物体，要像素）。
+
+    默认值按实测（v4 / v5 test 52 图 / conf 0.45）取：三条全关时 FP 6；
+    只开前两条时 FP 1、R 0.939→0.915；三条全开反而 F1 更低（见
+    `knowledge/docs/YOLO训练与评测记录.md` 2.15）。
     """
 
     drop_edge_fragments: bool = False
@@ -404,6 +410,14 @@ class PostprocessConfig:
     fragment_area_ratio: float = 0.02
     fragment_aspect_min: float = 0.5
     fragment_aspect_max: float = 1.8
+
+    drop_non_square_color: bool = False
+    square_area_ratio: float = 0.02
+    square_min_aspect: float = 0.65
+    square_min_extent: float = 0.45
+
+    drop_off_palette: bool = False
+    palette_min_ratio: float = 0.5
 
     def validate(self) -> None:
         if int(self.edge_margin_px) < 0:
@@ -415,6 +429,19 @@ class PostprocessConfig:
         if not (0.0 < lo < 1.0 < hi):
             raise ConfigError(
                 f"postprocess.fragment_aspect_min/max 需满足 0<min<1<max：{lo}/{hi}")
+        if not 0.0 < float(self.square_area_ratio) < 1.0:
+            raise ConfigError(
+                f"postprocess.square_area_ratio 必须在 (0, 1)：{self.square_area_ratio}")
+        if not 0.0 < float(self.square_min_aspect) <= 1.0:
+            raise ConfigError(
+                f"postprocess.square_min_aspect 必须在 (0, 1]：{self.square_min_aspect}")
+        if not 0.0 < float(self.square_min_extent) <= 1.0:
+            raise ConfigError(
+                f"postprocess.square_min_extent 必须在 (0, 1]：{self.square_min_extent}")
+        if not 0.0 < float(self.palette_min_ratio) <= 1.0:
+            raise ConfigError(
+                f"postprocess.palette_min_ratio 必须在 (0, 1]（比例不是百分比）："
+                f"{self.palette_min_ratio}")
 
 
 @dataclass
@@ -527,6 +554,12 @@ def from_dict(data: dict) -> AppConfig:
             fragment_area_ratio=float(post.get("fragment_area_ratio", 0.02)),
             fragment_aspect_min=float(post.get("fragment_aspect_min", 0.5)),
             fragment_aspect_max=float(post.get("fragment_aspect_max", 1.8)),
+            drop_non_square_color=bool(post.get("drop_non_square_color", False)),
+            square_area_ratio=float(post.get("square_area_ratio", 0.02)),
+            square_min_aspect=float(post.get("square_min_aspect", 0.65)),
+            square_min_extent=float(post.get("square_min_extent", 0.45)),
+            drop_off_palette=bool(post.get("drop_off_palette", False)),
+            palette_min_ratio=float(post.get("palette_min_ratio", 0.5)),
         ),
         pose=PoseConfig(
             enabled=bool(pose.get("enabled", False)),

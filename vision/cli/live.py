@@ -153,11 +153,17 @@ def run_detection_live(args, cfg, thresholds, detector) -> int:
     :param detector: 已建好的检测器
     :return: 进程退出码
     """
-    from ..yolo.color_check import judge_color, judge_top_color
+    from ..yolo.color_check import ColorConfig, judge_color, judge_top_color
     from ..yolo.draw import draw_detections, put_text
     from ..yolo.postprocess import PostprocessConfig, filter_detections
 
     post_cfg = PostprocessConfig.from_config(getattr(cfg, "postprocess", None))
+    # 判色与"框内颜色形状"共用这一份门槛，别再各拼一份 dict（两条路径飘开就会互相矛盾）
+    color_cfg = ColorConfig(min_saturation=cfg.color.min_saturation,
+                            min_value=cfg.color.min_value,
+                            hit_ratio_min=cfg.color.hit_ratio_min,
+                            ignore_border_px=cfg.color.ignore_border_px,
+                            min_valid_pixels=cfg.color.min_valid_pixels)
 
     source = build_source(cfg.input.source,
                           camera_params=dict(vars(cfg.input.camera)),
@@ -211,8 +217,11 @@ def run_detection_live(args, cfg, thresholds, detector) -> int:
                                else judge_color(hsv, det.bbox_xyxy, thresholds, **color_kwargs))
                     det.color = verdict.name
                     det.color_ratio = verdict.ratio
-                # 判色之后再过滤：被丢掉的碎片不参与颜色统计
-                dets = filter_detections(dets, frame.image_bgr.shape, post_cfg)
+                # 判色之后再过滤：被丢掉的碎片不参与颜色统计。
+                # hsv 与 thresholds 必须一起传——方形/调色板规则要用同一张 HSV 图，
+                # 少传会直接抛 ValueError（而不是静默不过滤）。
+                dets = filter_detections(dets, frame.image_bgr.shape, post_cfg,
+                                         hsv=hsv, thresholds=thresholds, color_cfg=color_cfg)
                 for det in dets:
                     is_top = str(det.class_name) == "top"
                     key = f"{det.class_name}/{det.color or '?'}"
