@@ -2,7 +2,7 @@
 
 用大白话说
     相机档位沿用现有采集配置，但这里只启动相机和窗口，不启动录包器。
-    默认仅共享内存；transport:=inherit 沿用主容器通信环境，不隐式替换 RMW。
+    默认使用 Zenoh。主逻辑 Compose 使用 transport:=inherit 继承容器的通信环境。
 """
 from pathlib import Path
 
@@ -13,14 +13,11 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from vision_depth.launch_transport import TRANSPORT_CHOICES, transport_actions
+from vision_depth.launch_transport import DEFAULT_TRANSPORT, TRANSPORT_CHOICES, transport_actions
 
 
 def _transport(context):
-    """默认配置 Fast DDS；继承模式不覆盖已有环境，相机子 launch 使用同一选择。"""
-    share = Path(get_package_share_directory('vision_depth'))
-    return transport_actions(LaunchConfiguration('transport').perform(context),
-                             share/'config/fastdds_shm_only.xml')
+    return transport_actions(LaunchConfiguration('transport').perform(context))
 
 
 def _viewer(context):
@@ -47,7 +44,7 @@ def generate_launch_description():
     config = LaunchConfiguration('config_file')
     return LaunchDescription([
         DeclareLaunchArgument('start_camera', default_value='true'),
-        DeclareLaunchArgument('transport', default_value='fastdds_shm', choices=TRANSPORT_CHOICES),
+        DeclareLaunchArgument('transport', default_value=DEFAULT_TRANSPORT, choices=TRANSPORT_CHOICES),
         DeclareLaunchArgument('config_file', default_value=str(share/'config/rgbd_side_viewer.yaml')),
         DeclareLaunchArgument('camera_config', default_value=str(share/'config/rgbd_capture.yaml')),
         DeclareLaunchArgument('weights', default_value=''),

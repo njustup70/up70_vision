@@ -1,7 +1,8 @@
 """MainLogic 的 RGB-D 只读入口，不初始化串口、不注册速度或机构动作。
 
 通过 python -m MainLogic.Main --main-module rgbd_readonly 加载。
-复用 Main.py 已初始化的 ROS 节点和 executor；不要用 R2n_Main 的底盘测试入口验收视觉。
+在启动 Main.py 前设置 rmw_zenoh_cpp，并接入主逻辑的 Zenoh 路由和 ROS domain。
+此入口复用 Main.py 已初始化的 ROS 节点和 executor。
 """
 import asyncio
 
