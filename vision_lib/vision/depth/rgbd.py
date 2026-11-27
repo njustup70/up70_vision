@@ -42,8 +42,13 @@ class ColorRectifier:
                 not np.isfinite(distortion).all() or not np.isfinite(dd).all() or
                 kc[0, 0] <= 0 or kc[1, 1] <= 0 or kd[0, 0] <= 0 or kd[1, 1] <= 0):
             raise ValueError('invalid camera calibration')
-        if ci.get('distortion_model', 'plumb_bob') != 'plumb_bob' or np.any(np.abs(dd) > 1e-12):
-            raise ValueError('require plumb_bob color and zero-distortion aligned depth')
+        model = ci.get('distortion_model', 'plumb_bob')
+        if model not in ('plumb_bob', 'rational_polynomial') or np.any(np.abs(dd) > 1e-12):
+            raise ValueError('require plumb_bob/rational_polynomial color and zero-distortion aligned depth')
+        if model == 'rational_polynomial' and distortion.size == 9 and abs(distortion[8]) <= 1e-12:
+            distortion = distortion[:8]
+        if distortion.size not in (4, 5, 8, 12, 14):
+            raise ValueError(f'unsupported distortion length: {distortion.size}')
         key = (h, w, tuple(kc.flat), tuple(kd.flat), tuple(distortion))
         if key != self._key:
             self._maps = cv2.initUndistortRectifyMap(kc, distortion, None, kd, (w, h), cv2.CV_32FC1)
