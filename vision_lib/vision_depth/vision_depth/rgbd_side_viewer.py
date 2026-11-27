@@ -206,6 +206,8 @@ class RgbdSideViewer(Node):
             self.stale_seen = False
             if ready['error']:
                 self.publisher.clear()
+                if self.problems.get('pipeline') != ready['error']:
+                    self.get_logger().error(f"pipeline error: {ready['error']}")
                 self.problems['pipeline'] = ready['error']
             else:
                 self.problems.pop('pipeline', None)
