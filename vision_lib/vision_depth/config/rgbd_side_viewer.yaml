@@ -36,6 +36,9 @@ rgbd_side_viewer:
     min_core_coverage: 0.6
     min_support_margin: 0.2
     output_dir: output/realtime_side
+    # 默认关闭图像计算，等待主逻辑调用 /rgbd_side/set_enabled 开启；
+    # 本地调试可传 launch 参数 start_enabled:=true，或在 GUI 窗口按空格键调用同一 service 切换。
+    start_enabled: false
     headless: false
     # 0.0 表示直到按 Q/Esc 退出；headless 验证可填 60.0。
     max_runtime_s: 0.0

@@ -2,6 +2,7 @@
 
 用大白话说
     窗口上的图、框和中心来自同一对 RGB-D；超过接收后年龄就撤掉坐标。
+    默认关闭图像计算，等待 /rgbd_side/set_enabled 开启；GUI 空格键经由同一 service 切换。
     本节点不发布抓取结果，保存快照也不等于用户已经标注或复核。
 """
 import hashlib
@@ -18,6 +19,7 @@ import rclpy
 from rclpy.node import Node
 from .sensor_qos import sensor_qos
 from sensor_msgs.msg import CameraInfo, Image
+from std_srvs.srv import SetBool
 
 from vision.depth.surface import PlaneParams
 from .color_config import load_color_config
@@ -77,7 +79,7 @@ class RgbdSideViewer(Node):
                     'min_points': 120, 'selection_policy': 'dominant',
                     'core_ratio': 0.6, 'min_valid_ratio': 0.5, 'min_support_ratio': 0.6,
                     'min_core_coverage': 0.6, 'min_support_margin': 0.2,
-                    'output_dir': 'output/realtime_side', 'headless': False,
+                    'output_dir': 'output/realtime_side', 'start_enabled': False, 'headless': False,
                     'max_runtime_s': 0.0}
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -118,6 +120,7 @@ class RgbdSideViewer(Node):
         self.worker = LatestWorker(SidePipeline(detector, params, thresholds, color_cfg))
         self.last_result = None
         self.publisher = CandidatePublisher(self, c['max_age_ms'])
+        self.enabled = bool(c['start_enabled'])
         self.epoch_seen = self.sync.epoch
         self.stale_seen = False
         self.counts = Counter()
@@ -133,7 +136,37 @@ class RgbdSideViewer(Node):
                 Image, c[f'{role}_topic'], self._image_callback(role), sensor_qos(5)))
             self.subscriptions_.append(self.create_subscription(
                 CameraInfo, c[f'{role}_info_topic'], self._info_callback(role), sensor_qos(5)))
-        self.get_logger().info(f'ready: {self.run_dir}; candidate centers are not validated object centers')
+        self.set_enabled_service = self.create_service(
+            SetBool, '/rgbd_side/set_enabled', self._handle_set_enabled)
+        self.get_logger().info(
+            f'ready: {self.run_dir}; enabled={self.enabled}; '
+            'candidate centers are not validated object centers')
+
+    def set_enabled(self, enabled):
+        """切换视觉计算开关；始终重置同步队列并废弃在途任务，关闭时撤销发布。"""
+        enabled = bool(enabled)
+        previous = self.enabled
+        self.enabled = enabled
+        self.sync.reset()
+        self.worker.invalidate()
+        self.last_result = None
+        self.stale_seen = False
+        self.epoch_seen = self.sync.epoch
+        self.problems.pop('pipeline', None)
+        if not enabled:
+            self.publisher.clear()
+            self.counts['disabled_calls'] += 1
+            message = 'disabled' if previous else 'already disabled'
+        else:
+            self.counts['enabled_calls'] += 1
+            message = 'enabled' if not previous else 'already enabled'
+        self.get_logger().info(f'/rgbd_side/set_enabled -> {message}')
+        return True, message
+
+    def _handle_set_enabled(self, request, response):
+        """ROS service 回调：只更新状态与清理队列后立即返回，不在回调内做图像处理。"""
+        response.success, response.message = self.set_enabled(request.data)
+        return response
 
     def _image_callback(self, role):
         """回调只检查几何外壳、统计和缓存消息，不解图或运行模型。"""
@@ -150,6 +183,8 @@ class RgbdSideViewer(Node):
                 self.sync.reset()
                 return
             self.problems.pop(role, None)
+            if not getattr(self, 'enabled', True):
+                return
             stamp = int(msg.header.stamp.sec)*1_000_000_000+int(msg.header.stamp.nanosec)
             self.sync.add(role, stamp, now, msg)
         return callback
@@ -191,6 +226,12 @@ class RgbdSideViewer(Node):
     def step(self):
         """提交最近图对并取走最新结果，返回当前可显示结果与错误文本。"""
         now = time.monotonic()
+        if not getattr(self, 'enabled', True):
+            self.publisher.clear()
+            self.publisher.expire(now)
+            detail = '; '.join(self.problems.values())
+            status = 'DISABLED (space to turn on) | /rgbd_side/set_enabled'
+            return None, f'{status}; {detail}' if detail else status
         if self.sync.epoch != self.epoch_seen:
             self.publisher.clear()
             self.worker.invalidate()
@@ -242,9 +283,11 @@ class RgbdSideViewer(Node):
 
 
 def run_window(node_factory, args=None):
-    """OpenCV GUI 仅在主线程运行，Q/M/S 控制显示与快照，headless 用于回放验证。"""
+    """OpenCV GUI 仅在主线程运行，Q/M/D/S 控制显示与快照，Space 通过 service 切换开关，headless 用于回放验证。"""
     rclpy.init(args=args)
     node = None
+    toggle_client = None
+    pending_toggle = None
     overlay = True
     depth_visible = True
     try:
@@ -253,6 +296,7 @@ def run_window(node_factory, args=None):
         if not headless:
             if not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY'):
                 raise ValueError('GUI display unavailable; use headless:=true for replay tests')
+            toggle_client = node.create_client(SetBool, '/rgbd_side/set_enabled')
             cv2.namedWindow('RGBD Side Viewer', cv2.WINDOW_NORMAL)
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.005)
@@ -263,16 +307,29 @@ def run_window(node_factory, args=None):
                 rclpy.spin_once(node, timeout_sec=0.)
                 if time.monotonic() >= deadline:
                     break
+            if pending_toggle is not None and pending_toggle.done():
+                try:
+                    response = pending_toggle.result()
+                    if response is None or not response.success:
+                        node.get_logger().warning(
+                            f'set_enabled toggle rejected: {None if response is None else response.message}')
+                except Exception as exc:
+                    node.get_logger().warning(f'set_enabled toggle failed: {exc!r}')
+                pending_toggle = None
             result, problem = node.step()
             now = time.monotonic()
             if result is None:
                 shown = np.zeros((480, 1000, 3), np.uint8)
                 cv2.putText(shown, problem.encode('ascii', 'replace').decode()[:110], (20, 50),
                             cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 200, 255), 1)
+                if not getattr(node, 'enabled', True):
+                    cv2.putText(shown, 'Q/Esc: quit | Space: enable', (20, 90),
+                                cv2.FONT_HERSHEY_SIMPLEX, .55, (180, 180, 180), 1)
                 stale = False
             else:
                 shown, stale = render_result(result, now, node.stats(now), overlay,
-                                             node.config['max_age_ms'], depth_visible)
+                                             node.config['max_age_ms'], depth_visible,
+                                             enabled=getattr(node, 'enabled', True))
                 if stale and not node.stale_seen:
                     node.counts['stale'] += 1
                     node.stale_seen = True
@@ -283,6 +340,13 @@ def run_window(node_factory, args=None):
                     break
                 if key in (ord('q'), 27):
                     break
+                if key == ord(' ') and pending_toggle is None and toggle_client is not None:
+                    if toggle_client.service_is_ready():
+                        request = SetBool.Request()
+                        request.data = not getattr(node, 'enabled', True)
+                        pending_toggle = toggle_client.call_async(request)
+                    else:
+                        node.get_logger().warning('/rgbd_side/set_enabled service not ready')
                 if key == ord('m'):
                     overlay = not overlay
                 if key == ord('d'):
@@ -304,6 +368,8 @@ def run_window(node_factory, args=None):
         print(f'rgbd_side_viewer error: {type(exc).__name__}: {exc}')
         return 2
     finally:
+        if toggle_client is not None and node is not None:
+            node.destroy_client(toggle_client)
         if node is not None:
             node.close()
             node.destroy_node()

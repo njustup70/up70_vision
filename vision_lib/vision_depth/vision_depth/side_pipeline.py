@@ -111,7 +111,7 @@ def colorize_depth(depth, max_mm=2000):
     return colored
 
 
-def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visible=True):
+def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visible=True, enabled=True):
     """返回图像及 stale 标志；过期图上不绘制任何框、平面、中心或坐标。"""
     age = max(0., (now-result['received'])*1000)
     stale = age > max_age_ms
@@ -156,9 +156,15 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
     height = max(image.shape[0], 270+(0 if stale else sum(sizes)))
     panel = np.full((height, 510, 3), 28, np.uint8)
     _text(panel, 'RGB-D SIDE | VISIBLE INLIER CENTROID', 24)
-    _text(panel, 'STALE - measurements hidden' if stale else
-          ('NO_DETECTION' if not observations else 'CANDIDATES - NOT VALIDATED'), 48,
-          (0, 180, 255) if stale else (150, 230, 150))
+    if not enabled:
+        status_text, status_color = 'DISABLED (space to turn on)', (0, 180, 255)
+    elif stale:
+        status_text, status_color = 'ENABLED | STALE - measurements hidden', (0, 180, 255)
+    elif not observations:
+        status_text, status_color = 'ENABLED | NO_DETECTION', (150, 230, 150)
+    else:
+        status_text, status_color = 'ENABLED | CANDIDATES - NOT VALIDATED', (150, 230, 150)
+    _text(panel, status_text, 48, status_color)
     _text(panel, f"Input RGB/D FPS: {stats.get('color_fps', 0):.1f}/{stats.get('depth_fps', 0):.1f}", 74)
     _text(panel, f"Process FPS(avg): {stats.get('process_fps', 0):.1f} | ReceiveAge: {age:.0f} ms", 98)
     t = result['timing_ms']
@@ -166,7 +172,7 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
     _text(panel, f"Detect+color: {t['inference']:.1f} | Geometry: {t['geometry']:.1f} ms", 146)
     _text(panel, f"SyncDrop: {stats.get('sync_dropped', 0)} ProcessDrop: {stats.get('processing_dropped', 0)}", 170)
     _text(panel, f"Stale: {stats.get('stale_count', 0)} Errors: {stats.get('errors', 0)}", 194)
-    _text(panel, 'Q/Esc: quit | M: mask | D: depth | S: snapshot', 218)
+    _text(panel, 'Q/Esc: quit | M: mask | D: depth | S: snapshot | Space: toggle', 218)
     _text(panel, 'Optical mm: X right, Y down, Z forward', 242)
     if not stale:
         y = 270
