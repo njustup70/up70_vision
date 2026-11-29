@@ -127,7 +127,9 @@ ros2 launch vision_depth rgbd_side_viewer.launch.py \
 
 后续终端仍需 source ROS、该虚拟环境和 `ros2_ws/install/setup.bash`，从仓库根启动。`ros2 run` 可执行文件的 Python 应与构建环境一致。权重和同名 `.names.json` 留在本地，不入 Git；没有文件就报错，不自动下载其他模型。默认加载本机的 mix4：0=block、1=top，640 输入，置信度 0.45，NMS IoU 0.45，保留全部类别。模型类名不证明平面的物理含义。
 
-launch 默认包含现有 aligned 相机启动：848×480@30、帧同步、SW D2C 到 COLOR、毫米深度、仅 SHM，**不会启动录包器**。已有相机占用时用 `start_camera:=false`，并保证该相机确实发布对齐深度。查看器不能仅凭话题名证明驱动开启了 D2C 或毫米换算。
+launch 默认包含现有 aligned 相机启动：848×480@30、帧同步、SW D2C 到 COLOR、毫米深度，**不会启动录包器**。已有相机占用时用 `start_camera:=false`，并保证该相机确实发布对齐深度。查看器不能仅凭话题名证明驱动开启了 D2C 或毫米换算。
+
+默认使用 Zenoh（`transport:=zenoh`）。主容器已有 Zenoh 等通信环境时，使用 `transport:=inherit`，相机子 launch 同样继承，不覆盖父环境的 RMW 或传输配置；没有 Zenoh 的旧本机环境可显式传 `transport:=fastdds_shm` 退回 Fast DDS 仅共享内存。`driverLogic_2027` 的运行模块导出与只读接入见 [交接手册](../../integration/driverlogic/README.md)。
 
 ```bash
 # 已有相机或 bag 回放；只启动查看器。
@@ -145,12 +147,11 @@ ros2 launch vision_depth rgbd_side_viewer.launch.py \
 ### 候选话题与 RViz
 
 启动时增加 `rviz:=true` 可同时打开 RViz（默认关闭）；也支持 `headless:=true rviz:=true`。
-确保相机、查看器、订阅终端和 RViz 的 `ROS_DOMAIN_ID`、RMW 与 SHM 配置相同：
+确保相机、查看器、订阅终端和 RViz 的 `ROS_DOMAIN_ID` 与 RMW 配置相同（默认 `rmw_zenoh_cpp`；若显式使用 `transport:=fastdds_shm`，则两端改为 `rmw_fastrtps_cpp` 并指定 `fastdds_shm_only.xml`）：
 
 ```bash
 export ROS_DOMAIN_ID=97
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/ros2_ws/src/vision_depth/config/fastdds_shm_only.xml
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
 ros2 launch vision_depth rgbd_side_viewer.launch.py rviz:=true
 # 另一终端 source 相同 ROS、虚拟环境及工作空间后：
 ros2 topic echo /rgbd_side/candidates

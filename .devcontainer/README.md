@@ -67,7 +67,7 @@ Gemini 的 udev 规则按 Orbbec 2.9.3 驱动说明在宿主安装。两台相�
 Wayland 会话需可用的 XWayland；预置配置和动态库检查不等于实际窗口验收。
 
 服务使用宿主网络和 IPC，默认 `ROS_DOMAIN_ID=97`，可在宿主设置环境变量覆盖。
-现有 launch 强制 Fast DDS 仅共享内存，适用于同机通信，尚未验证跨机部署。
+launch 默认使用 Zenoh（`transport:=zenoh`）；在已有主逻辑容器中可传 `transport:=inherit` 保留父环境，未安装 Zenoh 的旧本地环境可传 `transport:=fastdds_shm` 退回 Fast DDS 仅共享内存配置。本通用镜像默认未预装 `rmw_zenoh_cpp`，主逻辑 Zenoh 镜像构建与集成见 [交接手册](../integration/driverlogic/README.md)。
 
 ## 代码更新与软件检查
 

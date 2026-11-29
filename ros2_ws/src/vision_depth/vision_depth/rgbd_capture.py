@@ -175,8 +175,11 @@ def apply_dds_profile() -> str | None:
     所以 launch 与这里必须一起设置。
 
     想退回默认传输：`RGBD_CAPTURE_DDS_PROFILE=none`（或直接 export 自己的
-    FASTRTPS_DEFAULT_PROFILES_FILE，这里不覆盖已有值）。
+    FASTRTPS_DEFAULT_PROFILES_FILE，这里不覆盖已有值）。当外层已选 `rmw_zenoh_cpp`
+    时，跳过 Fast DDS SHM profile 注入。
     """
+    if os.environ.get("RMW_IMPLEMENTATION", "").strip() == "rmw_zenoh_cpp":
+        return os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE")
     choice = os.environ.get("RGBD_CAPTURE_DDS_PROFILE", "shm").strip()
     if choice.lower() in ("none", "off", "false"):
         return os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE")

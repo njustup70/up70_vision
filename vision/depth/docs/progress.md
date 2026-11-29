@@ -2,11 +2,13 @@
 
 > 只覆盖深度相机这条线。2D（ArUco / YOLO / 判色 / 海康相机）见 `knowledge/docs/progress.md`。
 >
-> 最后更新：2026-11-04
+> 最后更新：2026-11-29
 >
 > 侧面原型最初在 `feat/单箱侧面RGBD测量` 开发，已通过 #26 进入 main；当前状态以本文件的新记录为准。
 
 ## 一、一句话现状
+
+**2026-11-29 同步 `codex/rgbd-driverlogic-handoff` 至 `main`：** 将交付分支上的主逻辑只读适配器（`integration/driverlogic/`）、导出工具（`lab/export_driverlogic.py`，输出 `vision_lib/` + `mainlogic/` + `configs/` + `models/` 布局）、Zenoh 通信迁移（`launch_transport.py` 默认 `zenoh`、支持 `inherit` 继承容器环境，同时在 `main` 保留 `fastdds_shm` 可选兜底）、`ColorRectifier` 对 `rational_polynomial` 畸变模型的兼容以及 `rgbd_side_viewer` 管线错误日志修复同步回 `main`；保留 `main` 完整工程目录结构与既有 2D/ArUco/离线工具。迁移与部署见 [交接手册](../../../integration/driverlogic/README.md)。
 
 **2026-11-04 候选类别编号与颜色编号：** `/rgbd_side/candidates` 扩展为
 `vision_interfaces/msg/RgbdCandidateArray`。每个 `candidates[]` 元素保留原 `Detection3D`
