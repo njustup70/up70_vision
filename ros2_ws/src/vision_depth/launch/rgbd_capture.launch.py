@@ -23,7 +23,7 @@
 已知的坑
     · 驱动参数名随版本变（本机 orbbec_camera 2.9.3 已核对），换版本先
       `ros2 launch orbbec_camera gemini_330_series.launch.py --show-args`。
-    · 点云必须关：1280x800 的点云 16.4 MB/帧，30fps 近 500 MB/s，会打满 DDS 缓冲，
+    · 点云必须关：1280x800 的点云 16.4 MB/帧，30fps 近 500 MB/s，会耗尽传输缓冲，
       表现是「话题有频率但数据不完整」。
     · 关彩色时同步必须一起关，否则同步器一直等彩色帧，深度整条停发。
       本文件在 mode 里已经把这两个开关绑在一起，不用手工记。
@@ -36,9 +36,10 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription, LogInfo,
-                            OpaqueFunction, SetEnvironmentVariable)
+                            OpaqueFunction)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from vision_depth.launch_transport import DEFAULT_TRANSPORT, TRANSPORT_CHOICES, transport_actions
 
 #: 模式 -> (帧同步, D2C)。顺序与计划书步骤 B 的三段对照一致，不要改名。
 MODES = {
@@ -242,7 +243,7 @@ def _resolve(context):
     for name in ("enable_point_cloud", "enable_colored_point_cloud"):
         if name in explicit and _as_bool(name, explicit[name]):
             raise RuntimeError(
-                f"{name}:=true 会让点云占满 DDS 缓冲（30fps 近 500 MB/s），"
+                f"{name}:=true 会让点云占满传输缓冲（30fps 近 500 MB/s），"
                 "采集入口固定关闭点云；调试点云请另起 camera_only 或官方 launch。")
 
     notes = []
@@ -282,14 +283,13 @@ def _resolve(context):
         get_package_share_directory("orbbec_camera"), "launch", "gemini_330_series.launch.py")
     dds_profile = os.path.join(get_package_share_directory("vision_depth"),
                                "config", "fastdds_shm_only.xml")
-    lines.append(f"DDS 传输：仅 SHM（{dds_profile}）；采集端由 rgbd_capture 同步设置")
+    transport = LaunchConfiguration("transport").perform(context)
+    environment = transport_actions(transport, dds_profile)
+    lines.append(f"RGB-D transport={transport}")
 
     return [
         LogInfo(msg=line) for line in lines
-    ] + [
-        # 大图走 UDP 会分片，接收端一忙就在 transport 层丢帧（实测 1280x720 时
-        # 13 秒丢了 113 条，配对率掉到 87%）。两端都在本机，只走 SHM 最稳。
-        SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", dds_profile),
+    ] + environment + [
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(driver_launch),
             launch_arguments=resolved.items(),
@@ -300,6 +300,9 @@ def _resolve(context):
 def generate_launch_description():
     """声明全部参数（默认空串 = 没显式给），把实际展开交给 `_resolve`。"""
     declared = [
+        DeclareLaunchArgument("transport", default_value=DEFAULT_TRANSPORT,
+                              choices=TRANSPORT_CHOICES,
+                              description="通信传输模式：zenoh（默认）/ inherit / fastdds_shm"),
         DeclareLaunchArgument("mode", default_value=UNSET,
                               description=ARG_DESCRIPTIONS["mode"]),
         DeclareLaunchArgument("config_file", default_value=UNSET,

@@ -20,9 +20,8 @@ from .sensor_qos import sensor_qos
 from sensor_msgs.msg import CameraInfo, Image
 
 from vision.depth.surface import PlaneParams
-from vision.config.loader import load_thresholds, read_thresholds_settings
+from .color_config import load_color_config
 from vision.yolo import YoloDetector
-from vision.yolo.pipeline import ColorConfig
 from .side_pipeline import SidePipeline, info_dict, render_result, save_snapshot
 from .side_sync import LatestWorker, RgbdSynchronizer
 from .side_publish import CandidatePublisher
@@ -106,9 +105,7 @@ class RgbdSideViewer(Node):
         detector, self.model = checked_detector(c['weights'], c['imgsz'], c['conf'], c['iou'],
                                                  classes, names, c['max_detections'])
         color_path = Path(c['color_thresholds_file']).expanduser().resolve()
-        thresholds = load_thresholds(str(color_path))
-        color_cfg = ColorConfig(**read_thresholds_settings(str(color_path)))
-        color_cfg.validate()
+        thresholds, color_cfg = load_color_config(color_path)
         self.color_config = {'path': str(color_path),
                              'sha256': hashlib.sha256(color_path.read_bytes()).hexdigest(),
                              'settings': vars(color_cfg), 'thresholds': thresholds}
@@ -209,6 +206,8 @@ class RgbdSideViewer(Node):
             self.stale_seen = False
             if ready['error']:
                 self.publisher.clear()
+                if self.problems.get('pipeline') != ready['error']:
+                    self.get_logger().error(f"pipeline error: {ready['error']}")
                 self.problems['pipeline'] = ready['error']
             else:
                 self.problems.pop('pipeline', None)
