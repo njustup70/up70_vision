@@ -2,16 +2,9 @@
 
 活文档。面向 `driverLogic` 仓库的 **`driverLogic_2027`** 分支（Humble / Python 3.10 / Zenoh 环境）。
 
-## 1. 从 `main` 导出交付包
+## 1. 交付包内容
 
-在视觉仓库根目录执行导出命令（输出目录必须不存在）：
-
-```bash
-python3 lab/export_driverlogic.py --out /tmp/rgbd-handoff \
-  --model-dir knowledge/models
-```
-
-没有本地模型时可省略 `--model-dir`，部署前另行取得配套 `yolov8n_mix4.onnx` 与 `yolov8n_mix4.names.json`。导出目录结构如下：
+本目录由视觉仓库导出生成，直接使用即可，不需要再执行导出命令（导出工具不在包内）。目录结构如下：
 
 ```text
 vision_lib/
@@ -27,7 +20,7 @@ models/
 COLCON_IGNORE
 ```
 
-`MANIFEST.json` 与根目录 `SHA256SUMS` 记录本次导出的实际文件哈希；模型文件不提交 Git。
+`MANIFEST.json` 与根目录 `SHA256SUMS` 记录本包内各文件的实际哈希。模型文件不入 Git，部署前需另行取得配套的 `yolov8n_mix4.onnx` 与 `yolov8n_mix4.names.json`。
 
 ## 2. 放入主逻辑工作空间
 
