@@ -125,7 +125,86 @@ def test_readonly_entry_uses_existing_node_and_cleans_subscription(monkeypatch, 
         asyncio.run(exercise())
         assert len(adapters) == 1
         assert adapters[0].snapshot().status == 'closed'
-        assert 'RGBD status=waiting' in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert 'RGBD status=waiting' in out
+        assert 'enabled=None' in out
     finally:
+        node.destroy_node()
+        context.shutdown()
+
+
+def test_real_service_enable_disable_and_late_frame_isolation():
+    """真实 ROS service 切换视觉开关，关闭后忽略迟到帧，再开启等待新帧。"""
+    from std_srvs.srv import SetBool
+
+    context = Context()
+    rclpy.init(context=context)
+    node = Node('handoff_switch_test', context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    calls = []
+
+    def handle_set_enabled(request, response):
+        calls.append(bool(request.data))
+        response.success = True
+        response.message = 'enabled' if request.data else 'disabled'
+        return response
+
+    service = node.create_service(SetBool, '/handoff_switch_test/set_enabled', handle_set_enabled)
+    adapter = RgbdAdapter(node, topic='/handoff_switch_test/candidates',
+                          control_service='/handoff_switch_test/set_enabled')
+    qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                     reliability=ReliabilityPolicy.RELIABLE,
+                     durability=DurabilityPolicy.VOLATILE)
+    publisher = node.create_publisher(RgbdCandidateArray, '/handoff_switch_test/candidates', qos)
+
+    async def run_coro(coro):
+        task = asyncio.create_task(coro)
+        deadline = time.monotonic() + 5
+        while not task.done():
+            executor.spin_once(timeout_sec=.01)
+            await asyncio.sleep(.005)
+            if time.monotonic() >= deadline:
+                task.cancel()
+                pytest.fail('service call timed out')
+        return await task
+
+    async def exercise():
+        assert adapter.enabled is None
+        assert adapter.snapshot().status == 'waiting'
+        assert await run_coro(adapter.enable()) is True
+        assert adapter.enabled is True
+        assert calls == [True]
+
+        deadline = time.monotonic() + 5
+        while adapter.snapshot().status != 'active':
+            publisher.publish(array())
+            executor.spin_once(timeout_sec=.02)
+            await asyncio.sleep(.01)
+            if time.monotonic() >= deadline:
+                pytest.fail(f'expected active snapshot, got {adapter.snapshot()}')
+
+        assert await run_coro(adapter.disable()) is True
+        assert adapter.enabled is False
+        assert adapter.snapshot().status == 'disabled'
+        assert not adapter.snapshot().candidates
+
+        publisher.publish(array())
+        for _ in range(10):
+            executor.spin_once(timeout_sec=.01)
+            await asyncio.sleep(.005)
+        assert adapter.snapshot().status == 'disabled'
+
+        assert await run_coro(adapter.enable()) is True
+        assert adapter.enabled is True
+        assert adapter.snapshot().status == 'waiting'
+        assert calls == [True, False, True]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        adapter.close()
+        node.destroy_service(service)
+        executor.shutdown()
         node.destroy_node()
         context.shutdown()

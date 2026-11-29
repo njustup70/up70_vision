@@ -60,7 +60,7 @@ docker compose -f docker/R2n_compose.yml up -d zenoh_service vision_service
 docker compose -f docker/R2n_compose.yml logs -f zenoh_service vision_service
 ```
 
-主逻辑 Compose 使用 host 网络。视觉服务以 `transport:=inherit` 启动，继承 `rmw_zenoh_cpp`、domain 0 和禁用共享内存的配置，并连接同一个 router。相机 launch 和查看器 launch 手动启动时默认选择 `transport:=zenoh`，路由和 domain 仍取自运行环境。手动启动查看器时，从包含配套目录的 `src/rgbd/` 运行 `ros2 launch vision_depth rgbd_side_viewer.launch.py headless:=true`。识别 launch 默认启动一份 Gemini 驱动。使用已有驱动时加 `start_camera:=false`，并提供匹配的对齐彩深及两路 CameraInfo。
+主逻辑 Compose 使用 host 网络。视觉服务以 `transport:=inherit` 启动，继承 `rmw_zenoh_cpp`、domain 0 和禁用共享内存的配置，并连接同一个 router。相机 launch 和查看器 launch 手动启动时默认选择 `transport:=zenoh`，路由和 domain 仍取自运行环境。视觉侧默认 `start_enabled:=false`（相机保持常开，但等待 `/rgbd_side/set_enabled` 开启后才执行检测与平面拟合）；手动启动只读联调时，请从包含配套目录的 `src/rgbd/` 运行 `ros2 launch vision_depth rgbd_side_viewer.launch.py headless:=true start_enabled:=true`，也可在启动后调用 `ros2 service call /rgbd_side/set_enabled std_srvs/srv/SetBool "{data: true}"`（GUI 模式下可按空格键通过同一 service 切换）。识别 launch 默认启动一份 Gemini 驱动。使用已有驱动时加 `start_camera:=false`，并提供匹配的对齐彩深及两路 CameraInfo。
 
 从主逻辑仓库根目录打开用于只读联调的主逻辑容器终端：
 
@@ -84,7 +84,9 @@ python3 -m MainLogic.Main --main-module rgbd_test --main-func async_main
 
 ## 4. 候选接口
 
-`/rgbd_side/candidates` 发布 `vision_interfaces/msg/RgbdCandidateArray`，QoS 为可靠、易失、深度 1。适配器用 `snapshot()` 返回整帧快照，每次业务决策前重新读取。默认 0.5 秒的有效期按本地接收时钟计算，`age_s` 同样从本地接收时算起。
+`/rgbd_side/candidates` 发布 `vision_interfaces/msg/RgbdCandidateArray`，QoS 为可靠、易失、深度 1。视觉计算开关为 `/rgbd_side/set_enabled`（`std_srvs/srv/SetBool`），默认关闭（`start_enabled=false`）：开启时清空关闭期间的旧同步队列并重新等待新图对；关闭时停止 YOLO/深度/平面拟合、清空同步队列、使在途 worker 结果失效，并在存在活动候选时发布一次空候选与 `DELETEALL` marker。
+
+适配器用 `snapshot()` 返回整帧快照，每次业务决策前重新读取；通过 `await adapter.enable()` / `await adapter.disable()`（或 `set_enabled(bool)`）控制视觉计算，`adapter.enabled` 返回已知开关状态。`RgbdSnapshot.status` 包含 7 种状态：`waiting / active / empty / stale / invalid / disabled / closed`，仅 `active` 返回非空 `candidates`。默认 0.5 秒的有效期按本地接收时钟计算，`age_s` 同样从本地接收时算起。
 
 业务入口可参照 `rgbd_test`，为已经初始化的 `RosBridgeNodeInstance` 建一个 `RgbdAdapter`，供协程共享，退出时调用 `adapter.close()`。候选选择和坐标变换由业务层负责。
 

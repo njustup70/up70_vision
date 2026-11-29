@@ -17,7 +17,8 @@ async def async_main():
     try:
         while True:
             snapshot = adapter.snapshot()
-            print(f'RGBD status={snapshot.status} frame={snapshot.frame_id!r} '
+            print(f'RGBD status={snapshot.status} enabled={adapter.enabled} '
+                  f'frame={snapshot.frame_id!r} '
                   f'stamp_ns={snapshot.stamp_ns} age_s={snapshot.age_s} '
                   f'candidates={snapshot.candidates}', flush=True)
             await asyncio.sleep(1.0)

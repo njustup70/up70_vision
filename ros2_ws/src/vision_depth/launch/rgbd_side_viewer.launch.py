@@ -37,6 +37,11 @@ def _viewer(context):
         if headless.lower() not in ('true', 'false'):
             raise ValueError('headless must be true or false')
         overrides['headless'] = headless.lower() == 'true'
+    start_enabled = LaunchConfiguration('start_enabled').perform(context)
+    if start_enabled:
+        if start_enabled.lower() not in ('true', 'false'):
+            raise ValueError('start_enabled must be true or false')
+        overrides['start_enabled'] = start_enabled.lower() == 'true'
     duration = LaunchConfiguration('max_runtime_s').perform(context)
     if duration:
         overrides['max_runtime_s'] = float(duration)
@@ -55,6 +60,7 @@ def generate_launch_description():
         DeclareLaunchArgument('camera_config', default_value=str(share/'config/rgbd_capture.yaml')),
         DeclareLaunchArgument('weights', default_value=''),
         DeclareLaunchArgument('headless', default_value=''),
+        DeclareLaunchArgument('start_enabled', default_value=''),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('max_runtime_s', default_value=''),
         OpaqueFunction(function=_transport),

@@ -124,7 +124,7 @@ class CandidatePublisher:
             self.clear()
 
     def clear(self):
-        """以最后采集时间发空数组并清除标记；没有活动结果时不重复发。"""
+        """以最后采集时间发空数组并清除标记；无活动候选时不补发，无 header 的空帧会被下游判为 invalid。"""
         if not self.active:
             return
         array = RgbdCandidateArray()

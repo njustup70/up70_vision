@@ -212,6 +212,11 @@ def test_selected_nonzero_candidate_is_used_for_projection_render_and_snapshot(m
     assert shown[60, 100].tolist() == [255, 0, 255]
     assert any('Z=600.0' in line for line in lines)
     assert any('P1 SELECTED' in line for line in lines)
+    assert any('ENABLED | CANDIDATES' in line for line in lines)
+    assert any('Space: toggle' in line for line in lines)
+    lines.clear()
+    render_result(result, 1.2, {}, enabled=False)
+    assert any('DISABLED (space to turn on)' in line for line in lines)
     saved = save_snapshot(tmp_path, result, shown, {})
     data = json.loads((saved/'result.json').read_text())
     assert data['observations'][0]['measurement']['selected_index'] == 1
@@ -361,3 +366,24 @@ def test_camera_launch_does_not_override_viewer_config(monkeypatch):
     service.include_launch_description(module.generate_launch_description())
     assert service.run() == 0
     assert seen == ['/tmp/side-share/config/rgbd_side_viewer.yaml']
+
+
+def test_viewer_launch_forwards_start_enabled_override(monkeypatch):
+    """launch 参数 start_enabled 为空保留 YAML，非空校验并覆盖参数。"""
+    pytest.importorskip('rclpy')
+    from launch import LaunchService
+    from launch.actions import SetLaunchConfiguration
+    path = ROOT/'ros2_ws/src/vision_depth/launch/rgbd_side_viewer.launch.py'
+    spec = importlib.util.spec_from_file_location('side_viewer_launch_enabled_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    captured = []
+    monkeypatch.setattr(module, 'get_package_share_directory', lambda _: '/tmp/side-share')
+    monkeypatch.setattr(module, 'Node', lambda **kwargs: captured.append(kwargs) or [])
+    service = LaunchService()
+    desc = module.generate_launch_description()
+    desc.entities.insert(0, SetLaunchConfiguration('start_camera', 'false'))
+    desc.entities.insert(0, SetLaunchConfiguration('start_enabled', 'true'))
+    service.include_launch_description(desc)
+    assert service.run() == 0
+    assert captured[-1]['parameters'][1]['start_enabled'] is True
