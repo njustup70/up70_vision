@@ -270,3 +270,90 @@ def test_step_only_publishes_new_results_and_clears_errors_and_epoch(monkeypatch
     fake.sync.epoch = 2
     viewer.RgbdSideViewer.step(fake)
     assert fake.publisher.counts['cleared'] == 2
+
+
+def test_clear_before_first_publish_is_silent():
+    """从未发布过候选时调用 clear() 不补发无头空消息。"""
+    publisher = CandidatePublisher(Node(), 500)
+    publisher.clear()
+    assert publisher.detections.messages == []
+    assert publisher.markers.messages == []
+    assert publisher.counts['cleared'] == 0
+
+
+def test_set_enabled_gates_sync_invalidates_worker_and_clears_once(monkeypatch):
+    """视觉开关控制入队与计算；关闭只撤一次候选，重复关闭不重发。"""
+    from collections import Counter, deque
+    from vision_depth import rgbd_side_viewer as viewer
+    from vision_depth.side_sync import RgbdSynchronizer
+
+    class Worker:
+        """记录 invalidate 并提供可取结果。"""
+        def __init__(self):
+            self.invalidated = 0
+            self.submitted = []
+            self.ready = None
+
+        def invalidate(self):
+            self.invalidated += 1
+            self.ready = None
+
+        def submit(self, job):
+            self.submitted.append(job)
+
+        def take(self):
+            value, self.ready = self.ready, None
+            return value
+
+    info = {'width': 160, 'height': 120, 'frame_id': 'optical'}
+    fake = SimpleNamespace(
+        enabled=False,
+        sync=RgbdSynchronizer(),
+        epoch_seen=0,
+        worker=Worker(),
+        last_result=None,
+        stream_ok={'color': True, 'depth': True},
+        infos={'color': info, 'depth': info},
+        arrivals={'color': deque(maxlen=10), 'depth': deque(maxlen=10)},
+        publisher=CandidatePublisher(Node(), 500),
+        problems={},
+        stale_seen=False,
+        ages=[],
+        inference_ms=[],
+        geometry_ms=[],
+        counts=Counter(),
+        get_logger=lambda: SimpleNamespace(info=lambda *a: None, error=lambda *a: None),
+    )
+    msg = SimpleNamespace(
+        width=160, height=120,
+        header=SimpleNamespace(frame_id='optical', stamp=SimpleNamespace(sec=1, nanosec=0)),
+    )
+    color_cb = viewer.RgbdSideViewer._image_callback(fake, 'color')
+    color_cb(msg)
+    assert fake.sync.counts['color_received'] == 0
+    assert len(fake.arrivals['color']) == 1
+    out, text = viewer.RgbdSideViewer.step(fake)
+    assert out is None and 'DISABLED' in text
+
+    ok, message = viewer.RgbdSideViewer.set_enabled(fake, True)
+    assert (ok, message) == (True, 'enabled')
+    assert fake.sync.epoch == 1 and fake.worker.invalidated == 1
+    color_cb(msg)
+    assert fake.sync.counts['color_received'] == 1
+
+    value = result([observation([1, 2, 300])])
+    value['timing_ms'] = {'inference': 1, 'geometry': 1}
+    fake.worker.ready = {'job': {'pair': SimpleNamespace(epoch=fake.sync.epoch)}, 'value': value, 'error': None}
+    monkeypatch.setattr(viewer.time, 'monotonic', lambda: 10.1)
+    viewer.RgbdSideViewer.step(fake)
+    assert fake.publisher.active is True
+
+    ok, message = viewer.RgbdSideViewer.set_enabled(fake, False)
+    assert (ok, message) == (True, 'disabled')
+    assert fake.publisher.active is False
+    assert fake.publisher.counts['cleared'] == 1
+    assert fake.sync.epoch == 2 and fake.worker.invalidated == 2
+
+    ok, message = viewer.RgbdSideViewer.set_enabled(fake, False)
+    assert (ok, message) == (True, 'already disabled')
+    assert fake.publisher.counts['cleared'] == 1

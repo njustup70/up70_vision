@@ -71,7 +71,13 @@ def test_empty_same_stamp_restart_and_close():
     assert not state.snapshot().candidates
     state.update(message(stamp=1, rows=[candidate(.3), candidate(.7)]))
     assert [v.position_m[0] for v in state.snapshot().candidates] == [.3, .7]
+    state.clear('disabled')
+    assert state.snapshot().status == 'disabled'
+    assert not state.snapshot().candidates
+    state.clear('waiting')
+    assert state.snapshot().status == 'waiting'
     state.close()
+    state.clear('waiting')
     state.close()
     state.update(message())
     assert state.snapshot().status == 'closed'
@@ -165,6 +171,9 @@ def test_export_complete_hashed_and_models_separate(tmp_path):
     viewer_yaml = (out/'vision_lib/vision_depth/config/rgbd_side_viewer.yaml').read_text(encoding='utf-8')
     assert 'models/yolov8n_mix4.onnx' in viewer_yaml
     assert 'knowledge/models/' not in viewer_yaml
+    assert 'start_enabled: false' in viewer_yaml
+    package_xml = (out/'vision_lib/vision_depth/package.xml').read_text(encoding='utf-8')
+    assert '<exec_depend>std_srvs</exec_depend>' in package_xml
     assert len(list((out/'model_assets').iterdir())) == 2
     assert not list((out/'vision_lib').rglob('*.onnx'))
     before = (out/'MANIFEST.json').read_bytes()
@@ -246,3 +255,109 @@ def test_load_color_config_reads_repo_thresholds():
     assert 'red' in thresholds and 'blue' in thresholds
     assert cfg.min_valid_pixels >= 1
     assert 0.0 < cfg.hit_ratio_min <= 1.0
+
+
+def test_adapter_enable_disable_flow_without_ros(monkeypatch):
+    """无 ROS 环境下通过桩对象验证 RgbdAdapter 异步开关、迟到帧拦截与关闭清理。"""
+    import asyncio
+    from types import ModuleType
+    from MainLogic.adapters.rgbd import RgbdAdapter
+
+    rclpy_mod = ModuleType('rclpy')
+    qos_mod = ModuleType('rclpy.qos')
+    qos_mod.DurabilityPolicy = NS(VOLATILE=0)
+    qos_mod.HistoryPolicy = NS(KEEP_LAST=0)
+    qos_mod.ReliabilityPolicy = NS(RELIABLE=0)
+    qos_mod.QoSProfile = lambda **kwargs: NS(**kwargs)
+    std_srvs_mod = ModuleType('std_srvs')
+    std_srvs_srv = ModuleType('std_srvs.srv')
+    std_srvs_srv.SetBool = NS(Request=lambda: NS(data=False))
+    vision_if_mod = ModuleType('vision_interfaces')
+    vision_if_msg = ModuleType('vision_interfaces.msg')
+    vision_if_msg.RgbdCandidateArray = object
+    for name, mod in (('rclpy', rclpy_mod), ('rclpy.qos', qos_mod),
+                      ('std_srvs', std_srvs_mod), ('std_srvs.srv', std_srvs_srv),
+                      ('vision_interfaces', vision_if_mod), ('vision_interfaces.msg', vision_if_msg)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class FakeFuture:
+        """立即完成的假 future。"""
+        def __init__(self, response):
+            self._response = response
+
+        def done(self):
+            return True
+
+        def cancel(self):
+            pass
+
+        def result(self):
+            return self._response
+
+    class FakeClient:
+        """记录开关请求并返回配置结果。"""
+        def __init__(self):
+            self.requests = []
+            self.ready = True
+
+        def service_is_ready(self):
+            return self.ready
+
+        def call_async(self, request):
+            self.requests.append(request.data)
+            return FakeFuture(NS(success=True, message='ok'))
+
+    class FakeNode:
+        """最小节点桩，提供订阅、客户端与日志接口。"""
+        def __init__(self):
+            self.client = FakeClient()
+            self.sub_callback = None
+            self.destroyed = []
+            self.logger = NS(info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None)
+
+        def create_client(self, srv_type, name):
+            return self.client
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            self.sub_callback = cb
+            return ('sub', topic)
+
+        def destroy_subscription(self, sub):
+            self.destroyed.append(sub)
+
+        def destroy_client(self, client):
+            self.destroyed.append('client')
+
+        def get_logger(self):
+            return self.logger
+
+    node = FakeNode()
+    adapter = RgbdAdapter(node)
+
+    async def exercise():
+        assert adapter.enabled is None
+        assert adapter.snapshot().status == 'waiting'
+        assert await adapter.enable() is True
+        assert adapter.enabled is True
+        node.sub_callback(message())
+        assert adapter.snapshot().status == 'active'
+        assert len(adapter.snapshot().candidates) == 1
+
+        assert await adapter.disable() is True
+        assert adapter.enabled is False
+        assert adapter.snapshot().status == 'disabled'
+        assert adapter.snapshot().candidates == ()
+
+        # 关闭后收到的迟到帧必须被丢弃，不能恢复旧候选。
+        node.sub_callback(message())
+        assert adapter.snapshot().status == 'disabled'
+
+        # 再次开启应进入 waiting，不能沿用关闭前的旧数据。
+        assert await adapter.enable() is True
+        assert adapter.snapshot().status == 'waiting'
+        assert node.client.requests == [True, False, True]
+
+    asyncio.run(exercise())
+    adapter.close()
+    assert adapter.snapshot().status == 'closed'
+    assert len(node.destroyed) == 2
