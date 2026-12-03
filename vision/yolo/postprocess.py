@@ -285,21 +285,27 @@ def filter_detections(detections,
     :param image: 原图 BGR 数组（推荐）或 `(H, W, ...)` 形状元组；只有形状类规则时
                   传形状就够，开了 `drop_non_square_color` / `drop_off_palette` 必须传 HSV
     :param cfg: 过滤参数；None 表示不过滤
-    :param hsv: 整帧 HSV 图；`cfg.needs_pixels` 为真时必填
-    :param thresholds: 颜色阈值表；`cfg.needs_pixels` 为真时必填
+    :param hsv: 整帧 HSV 图；`cfg.needs_pixels` 且存在需按像素检查的框时必填
+    :param thresholds: 颜色阈值表；同上必填
     :param color_cfg: 判色门槛；None 用 `ColorConfig()` 默认值
     :return: 过滤后的新列表（保持原顺序）
 
-    :raises ValueError: 开了需要像素的规则却没给 `hsv` / `thresholds`
-                        （宁可报错，也不要"以为在过滤、其实静默没过滤"）
+    :raises ValueError: 开了需要像素的规则、且确有候选框要按像素检查，却没给 `hsv` / `thresholds`
+                        （宁可报错，也不要"以为在过滤、其实静默没过滤"；
+                        空帧与纯码帧没有要检查的框，不报错）
     """
     if cfg is None:
         return list(detections)
     shape = _image_shape(image)
-    if cfg.needs_pixels and (hsv is None or not thresholds):
+    # 只有"真会被像素规则检查的框"存在时才要求 HSV：空帧没有可过滤目标，纯码帧的码
+    # 在下面直接放行。空场帧很常见，不能因为调用方没传 HSV 就把正常空帧判成错误。
+    needs_pixels_now = cfg.needs_pixels and any(
+        isinstance(d, Detection) and not is_marker(d) for d in detections)
+    if needs_pixels_now and (hsv is None or not thresholds):
         raise ValueError(
             "postprocess 开了需要像素的规则（drop_non_square_color / drop_off_palette），"
-            "但没有传 hsv/thresholds：调用方要先 cvtColor(BGR2HSV) 并把阈值表传进来")
+            "有候选框需要按像素检查，但没有传 hsv/thresholds："
+            "调用方要先 cvtColor(BGR2HSV) 并把阈值表传进来")
 
     kept = []
     for det in detections:

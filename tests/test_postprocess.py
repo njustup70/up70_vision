@@ -210,6 +210,41 @@ def test_pixel_rules_require_hsv():
                           hsv=cv2.cvtColor(img, cv2.COLOR_BGR2HSV))
 
 
+def test_empty_frame_with_pixel_rules_does_not_raise():
+    """空帧没有可过滤的框：不传 hsv/thresholds 也不该报错（空场帧很常见）。"""
+    assert filter_detections([], SHAPE, CFG_SQUARE) == []
+    assert filter_detections([], SHAPE, CFG_PALETTE) == []
+
+
+def test_marker_only_frame_with_pixel_rules_does_not_raise():
+    """纯码帧的码直接放行，不需要 HSV。"""
+    class FakeMarker:
+        marker_id = 7
+        corners_px = None
+        center_px = (0.0, 0.0)
+
+    marker = FakeMarker()
+    assert filter_detections([marker], SHAPE, CFG_SQUARE) == [marker]
+
+
+def test_process_frame_empty_detections_with_pixel_rules():
+    """回归：零检出 + 像素规则曾抛 ValueError，把正常空场帧判成故障。
+
+    必须走 process_frame——bug 只在“检测器返回空列表、pipeline 因而不算 HSV”
+    这条真实路径上出现，直接调 filter_detections 复现不到。
+    """
+    from vision.types import Frame
+    from vision.yolo.pipeline import process_frame
+
+    class EmptyDetector:
+        def detect(self, image_bgr):
+            return []
+
+    frame = Frame(np.zeros((64, 64, 3), np.uint8), index=0, source="test")
+    assert process_frame(frame, EmptyDetector(), PALETTE,
+                         post_cfg=CFG_SQUARE).detections == []
+
+
 def test_needs_pixels_property():
     """只有像素类规则才需要 HSV；纯几何规则不需要（省一次 cvtColor）。"""
     assert PostprocessConfig(drop_edge_fragments=True).needs_pixels is False
