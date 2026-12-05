@@ -94,6 +94,8 @@ ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
+| `header.stamp` | `builtin_interfaces/Time` | 图像采集时间戳（代表帧深度图时间，`sec` + `nanosec`，与 3D 观测时刻对齐） |
+| `timestamp_ns` | `int64` | 图像采集时间戳（纳秒整数，与 `header.stamp` 一致，便于直接读取） |
 | `left_top_valid` / `right_top_valid` | `bool` | 左右塔顶是否有效检出 |
 | `left_top_center` / `right_top_center` | `geometry_msgs/Point` | 左右两个塔顶**上表面中心**坐标（相机光学系，单位 `m`） |
 | `left_top_normal` / `right_top_normal` | `geometry_msgs/Vector3` | 上表面朝向相机的单位法向 |
