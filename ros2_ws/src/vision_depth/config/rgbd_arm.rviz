@@ -1,0 +1,29 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Enabled: true
+      Name: Grid
+    - Class: rviz_default_plugins/Image
+      Enabled: true
+      Name: ColorImage
+      Topic:
+        Value: /camera/color/image_raw
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: ArmTargetsMarkers
+      Topic:
+        Value: /rgbd_arm/markers
+  Global Options:
+    Fixed Frame: camera_color_optical_frame
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.8
+      Name: Current View
+      Pitch: 0.4
+      Yaw: 1.57

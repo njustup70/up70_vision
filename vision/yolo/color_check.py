@@ -11,6 +11,7 @@
 """
 
 from dataclasses import dataclass
+import math
 
 import cv2
 import numpy as np
@@ -294,3 +295,87 @@ def judge_color(hsv: np.ndarray,
     if best_name is None or best_ratio < float(hit_ratio_min):
         return ColorVerdict(None, best_ratio, n_valid, ratios, reason="below_hit_ratio_min")
     return ColorVerdict(best_name, best_ratio, n_valid, ratios, reason="ok")
+
+
+@dataclass(frozen=True)
+class OverheadColorVerdict:
+    """俯视视角下物体顶面的颜色与红蓝分割朝向结论。"""
+
+    layout: str
+    red_ratio: float
+    blue_ratio: float
+    valid_pixels: int
+    angle_deg: float | None = None
+    reason: str = "ok"
+
+
+def judge_overhead_layout(hsv: np.ndarray,
+                          bbox: BBox,
+                          thresholds: dict,
+                          mask: np.ndarray | None = None,
+                          min_saturation: int = 40,
+                          min_value: int = 40,
+                          hit_ratio_min: float = 0.50,
+                          ignore_border_px: int = 3,
+                          min_valid_pixels: int = DEFAULT_MIN_VALID_PIXELS,
+                          single_color_other_max: float = 0.12,
+                          axis_min_sep: float = 0.10) -> OverheadColorVerdict:
+    """判定俯视视角下顶面是纯红、纯蓝，还是红蓝对半及其相对方位。
+
+    当提供 ``mask``（例如去飞点后的上表面深度掩码）时，只在掩码内采样像素，
+    避免背景地面或侧面颜色混入统计。
+    """
+    red_segments = thresholds.get("red")
+    blue_segments = thresholds.get("blue")
+    if not red_segments or not blue_segments:
+        return OverheadColorVerdict("unknown", 0.0, 0.0, 0, reason="missing_red_blue_thresholds")
+
+    height, width = hsv.shape[:2]
+    x1, y1, x2, y2 = clip_bbox(bbox, width, height)
+    if mask is None and ignore_border_px > 0:
+        b = int(ignore_border_px)
+        x1, y1, x2, y2 = x1 + b, y1 + b, x2 - b, y2 - b
+    if x2 <= x1 or y2 <= y1:
+        return OverheadColorVerdict("unknown", 0.0, 0.0, 0, reason="empty_roi")
+
+    roi = hsv[y1:y2, x1:x2]
+    valid = valid_pixel_mask(roi, min_saturation, min_value) > 0
+    if mask is not None:
+        if mask.shape[:2] != (height, width):
+            raise ValueError("mask shape must match hsv image")
+        valid = valid & (mask[y1:y2, x1:x2] > 0)
+
+    n_valid = int(np.count_nonzero(valid))
+    if n_valid < int(min_valid_pixels):
+        return OverheadColorVerdict("unknown", 0.0, 0.0, n_valid, reason="too_few_valid_pixels")
+
+    red_mask = (mask_for_segments(roi, red_segments) > 0) & valid
+    blue_mask = (mask_for_segments(roi, blue_segments) > 0) & valid
+    red_px = int(np.count_nonzero(red_mask))
+    blue_px = int(np.count_nonzero(blue_mask))
+    red_ratio = red_px / float(n_valid)
+    blue_ratio = blue_px / float(n_valid)
+    if red_ratio + blue_ratio < float(hit_ratio_min):
+        return OverheadColorVerdict("unknown", red_ratio, blue_ratio, n_valid, reason="below_hit_ratio_min")
+
+    if blue_px <= float(single_color_other_max) * max(1, red_px):
+        return OverheadColorVerdict("red_only", red_ratio, blue_ratio, n_valid, reason="single_red")
+    if red_px <= float(single_color_other_max) * max(1, blue_px):
+        return OverheadColorVerdict("blue_only", red_ratio, blue_ratio, n_valid, reason="single_blue")
+
+    red_rows, red_cols = np.nonzero(red_mask)
+    blue_rows, blue_cols = np.nonzero(blue_mask)
+    r_row, r_col = float(np.median(red_rows)), float(np.median(red_cols))
+    b_row, b_col = float(np.median(blue_rows)), float(np.median(blue_cols))
+    d_col = abs(r_col - b_col) / float(max(1, x2 - x1))
+    d_row = abs(r_row - b_row) / float(max(1, y2 - y1))
+    angle_deg = math.degrees(math.atan2(r_row - b_row, r_col - b_col))
+
+    if max(d_col, d_row) < float(axis_min_sep):
+        return OverheadColorVerdict("unknown", red_ratio, blue_ratio, n_valid, angle_deg, reason="ambiguous_split")
+
+    if d_col >= d_row:
+        layout = "split_red_left" if r_col < b_col else "split_blue_left"
+    else:
+        layout = "split_red_up" if r_row < b_row else "split_blue_up"
+    return OverheadColorVerdict(layout, red_ratio, blue_ratio, n_valid, angle_deg, reason="two_colour_split")
