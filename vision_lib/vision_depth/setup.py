@@ -21,7 +21,7 @@ setup(
     zip_safe=True,
     maintainer="up70",
     maintainer_email="up70@example.com",
-    description="D435i 俯视机械臂视觉触发识别与话题发布",
+    description="Orbbec Gemini 336L 俯视机械臂视觉触发识别与话题发布",
     license="Proprietary",
     entry_points={
         "console_scripts": [

@@ -1,11 +1,11 @@
-# D435i 俯视机械臂视觉节点参数（由 rgbd_arm.launch.py 加载）。
+# Orbbec Gemini 336L 俯视机械臂视觉节点参数（由 rgbd_arm.launch.py 加载）。
 # 从仓库根目录启动时，weights 与 arm_config_file 均相对于仓库根目录解析。
 rgbd_arm_node:
   ros__parameters:
     color_topic: /camera/color/image_raw
-    depth_topic: /camera/aligned_depth_to_color/image_raw
+    depth_topic: /camera/depth/image_raw
     color_info_topic: /camera/color/camera_info
-    depth_info_topic: /camera/aligned_depth_to_color/camera_info
+    depth_info_topic: /camera/depth/camera_info
     output_topic: /rgbd_arm/targets
     marker_topic: /rgbd_arm/markers
     weights: models/yolov8n_mix4.onnx

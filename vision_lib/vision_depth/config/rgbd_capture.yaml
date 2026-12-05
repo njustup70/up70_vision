@@ -1,0 +1,54 @@
+# Orbbec Gemini 336L 俯视精度采集配置（由 rgbd_capture.launch.py 读取）。
+# 848x480@30 对齐到彩色像素网格，关闭空间/时域/空洞插值以保边缘精度（由节点多帧中值降噪）。
+
+# 采集模式：raw（同步关、D2C 关）/ sync（同步开、D2C 关）/ aligned（同步开、D2C 开）。
+mode: aligned
+
+camera_name: camera
+
+color:
+  enable: true
+  width: 848
+  height: 480
+  fps: 30
+
+depth:
+  enable: true
+  width: 848
+  height: 480
+  fps: 30
+  # true：深度值按 scale 换算成毫米（16UC1）。关掉会让所有距离错一个量级且不报错。
+  enable_depth_scale: true
+
+frame_sync:
+  enable: true
+
+# D2C（depth to color）：把深度对齐到彩色坐标。
+d2c:
+  registration: true
+  align_mode: SW
+  align_target_stream: COLOR
+
+# 时间域：global（相机全局时间）/ device / system。
+time_domain: global
+
+# 点云必须关：避免占满 DDS 传输缓冲。
+point_cloud:
+  enable: false
+  enable_colored: false
+
+# 俯视机械臂定位需保留原始边缘深度，因此关闭 spatial / temporal / hole_filling，
+# 避免在物体与地面交界处插值出假深度飞点；时域降噪由 rgbd_arm_node 的多帧中值完成。
+# noise_removal 保留 Orbbec 驱动默认开启。
+postprocess:
+  noise_removal: true
+  spatial: false
+  temporal: false
+  hole_filling: false
+  decimation: false
+  threshold: false
+  hardware_noise_removal: false
+  disp_outliers: false
+
+# 多机同场时用序列号锁定设备；留空表示由驱动选第一台。
+serial_number: ""

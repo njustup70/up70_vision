@@ -377,12 +377,12 @@ def render_arm_result(
 
     if depth_image is not None:
         cv2.rectangle(depth_image, (0, 0), (depth_image.shape[1] - 1, 24), (0, 0, 0), -1)
-        cv2.putText(depth_image, 'D435i MEDIAN DEPTH | BLACK=INVALID 0-2000mm', (8, 17),
+        cv2.putText(depth_image, 'GEMINI 336L MEDIAN DEPTH | BLACK=INVALID 0-2000mm', (8, 17),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
 
     panel_h = max(image.shape[0], 440)
     panel = np.full((panel_h, 540, 3), 28, np.uint8)
-    _text(panel, 'D435i OVERHEAD ARM VISION | /rgbd_arm/targets', 24)
+    _text(panel, 'GEMINI 336L OVERHEAD ARM VISION | /rgbd_arm/targets', 24)
     if capturing:
         mode_line, mode_color = 'CAPTURING BURST...', (0, 200, 255)
     elif continuous:

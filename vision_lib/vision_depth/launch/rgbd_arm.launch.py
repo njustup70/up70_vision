@@ -1,4 +1,4 @@
-"""一键启动 D435i 相机与俯视机械臂视觉节点；本地单机联调默认使用 transport:=inherit。"""
+"""一键启动 Orbbec Gemini 336L 相机与俯视机械臂视觉节点；本地单机联调默认使用 transport:=inherit。"""
 
 from pathlib import Path
 
@@ -59,7 +59,7 @@ def generate_launch_description():
         DeclareLaunchArgument('start_camera', default_value='true'),
         DeclareLaunchArgument('transport', default_value='inherit', choices=TRANSPORT_CHOICES),
         DeclareLaunchArgument('config_file', default_value=str(share / 'config/rgbd_arm.yaml')),
-        DeclareLaunchArgument('camera_config', default_value=str(share / 'config/d435i_capture.yaml')),
+        DeclareLaunchArgument('camera_config', default_value=str(share / 'config/rgbd_capture.yaml')),
         DeclareLaunchArgument('weights', default_value=''),
         DeclareLaunchArgument('arm_config_file', default_value=''),
         DeclareLaunchArgument('headless', default_value=''),
@@ -71,8 +71,9 @@ def generate_launch_description():
         SetEnvironmentVariable('OPENBLAS_NUM_THREADS', '1'),
         GroupAction(
             actions=[IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(share / 'launch/d435i_capture.launch.py')),
+                PythonLaunchDescriptionSource(str(share / 'launch/rgbd_capture.launch.py')),
                 launch_arguments={
+                    'mode': 'aligned',
                     'config_file': LaunchConfiguration('camera_config'),
                     'transport': LaunchConfiguration('transport'),
                 }.items(),

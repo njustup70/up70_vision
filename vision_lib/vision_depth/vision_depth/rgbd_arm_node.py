@@ -44,15 +44,15 @@ def _reentrant_group():
 
 
 class RgbdArmNode(Node):
-    """D435i 俯视识别节点：支持单次高精拍照触发与连续预览切换。"""
+    """Gemini 336L 俯视识别节点：支持单次高精拍照触发与连续预览切换。"""
 
     def __init__(self):
         super().__init__('rgbd_arm_node')
         defaults = {
             'color_topic': '/camera/color/image_raw',
-            'depth_topic': '/camera/aligned_depth_to_color/image_raw',
+            'depth_topic': '/camera/depth/image_raw',
             'color_info_topic': '/camera/color/camera_info',
-            'depth_info_topic': '/camera/aligned_depth_to_color/camera_info',
+            'depth_info_topic': '/camera/depth/camera_info',
             'output_topic': '/rgbd_arm/targets',
             'marker_topic': '/rgbd_arm/markers',
             'weights': 'models/yolov8n_mix4.onnx',
@@ -377,7 +377,7 @@ def run_window(node_factory, args=None) -> int:
                 raise ValueError('GUI display unavailable; run with headless:=true')
             capture_client = node.create_client(Trigger, '/rgbd_arm/capture')
             continuous_client = node.create_client(SetBool, '/rgbd_arm/set_continuous')
-            cv2.namedWindow('D435i Arm Vision', cv2.WINDOW_NORMAL)
+            cv2.namedWindow('Gemini 336L Arm Vision', cv2.WINDOW_NORMAL)
 
         # 若处于真实 ROS 环境，使用 MultiThreadedExecutor 后台线程接收双流及并发响应 Trigger。
         if hasattr(rclpy, 'executors') and hasattr(rclpy.executors, 'MultiThreadedExecutor'):
@@ -417,9 +417,9 @@ def run_window(node_factory, args=None) -> int:
                         result, node.stats(now), overlay=overlay,
                         depth_visible=depth_visible, continuous=node.continuous, capturing=capturing,
                     )
-                cv2.imshow('D435i Arm Vision', shown)
+                cv2.imshow('Gemini 336L Arm Vision', shown)
                 key = cv2.waitKey(5) & 255
-                if cv2.getWindowProperty('D435i Arm Vision', cv2.WND_PROP_VISIBLE) < 1:
+                if cv2.getWindowProperty('Gemini 336L Arm Vision', cv2.WND_PROP_VISIBLE) < 1:
                     break
                 if key in (ord('q'), 27):
                     break

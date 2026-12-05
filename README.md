@@ -1,6 +1,6 @@
-# RGB-D 俯视视觉 → 机械臂本地联调手册
+# RGB-D 俯视视觉 → 机械臂本地联调手册（Orbbec Gemini 336L）
 
-面向机械臂本地单机联调（Ubuntu 22.04 / ROS 2 Humble / Python 3.10 / **Intel RealSense D435i** 俯视拍摄）。不经过主逻辑工控机，直接在机械臂电脑上同时启动机械臂模块与本视觉模块。
+面向机械臂本地单机联调（Ubuntu 22.04 / ROS 2 Humble / Python 3.10 / **Orbbec Gemini 336L** 俯视拍摄，与主仓库 `main` 使用同一款相机及 `orbbec_camera` 驱动）。不经过主逻辑工控机，直接在机械臂电脑上同时启动机械臂模块与本视觉模块。
 
 ---
 
@@ -8,8 +8,8 @@
 
 ```text
 vision_lib/
-  vision/            # 纯 Python：D435i 彩深校正、多帧中值降噪、俯视几何定位、YOLO+HSV
-  vision_depth/      # ROS 2 节点、D435i 启动文件与参数配置
+  vision/            # 纯 Python：Orbbec 零畸变 D2C 彩深校正、多帧中值降噪、俯视几何定位、YOLO+HSV
+  vision_depth/      # ROS 2 节点、Orbbec Gemini 336L 启动文件与参数配置
   vision_interfaces/ # 自定义消息 ArmTargets.msg
   pyproject.toml
   requirements.txt
@@ -26,12 +26,16 @@ arm_demo/
 
 ## 2. 环境准备与编译
 
-1. **安装 ROS 2 与 RealSense D435i 驱动**（USB 3.0 连接 D435i）：
-   ```bash
-   sudo apt update
-   sudo apt install -y ros-humble-realsense2-camera ros-humble-geometry-msgs \
-     ros-humble-visualization-msgs ros-humble-rviz2
-   ```
+1. **安装 ROS 2 依赖与 Orbbec Gemini 336L 驱动**（USB 3.0 连接 Gemini 336L）：
+   - 先安装基础 ROS 2 消息与可视化包：
+     ```bash
+     sudo apt update
+     sudo apt install -y ros-humble-geometry-msgs ros-humble-visualization-msgs ros-humble-rviz2
+     ```
+   - 安装并 source `orbbec_camera`（`OrbbecSDK_ROS2`，已验证 2.9.3 / 2.10.7，与主仓库环境一致），并确认可执行：
+     ```bash
+     ros2 launch orbbec_camera gemini_330_series.launch.py --show-args
+     ```
 2. **校验模型权重**（模型不进 Git，请将 `yolov8n_mix4.onnx` 与 `yolov8n_mix4.names.json` 放入 `models/`）：
    ```bash
    cd models && sha256sum -c SHA256SUMS && cd ..
@@ -64,7 +68,7 @@ ros2 launch vision_depth rgbd_arm.launch.py headless:=true
 ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
 ```
 
-启动后 D435i 保持常开同步（默认待机不乱发旧坐标）。若本机驱动把话题发布在 `/camera/camera/...` 下，修改 `vision_lib/vision_depth/config/rgbd_arm.yaml` 并重新 `colcon build` 即可。
+启动后 Gemini 336L 以 `aligned` 模式（帧同步 + 软件 D2C 对齐到彩色网格）保持常开同步（默认待机不乱发旧坐标），默认订阅 `/camera/color/image_raw` 与 `/camera/depth/image_raw`（及其对应的 `camera_info`）。若修改了 `camera_name` 或相机档位，请调整 `vision_lib/vision_depth/config/rgbd_capture.yaml` 与 `vision_lib/vision_depth/config/rgbd_arm.yaml` 并重新 `colcon build`。
 
 ---
 
@@ -117,5 +121,5 @@ ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
 
 ## 6. 减小误差与底盘 ±50 mm XY 矫正说明
 
-1. **视觉侧降噪与去偏**：D435i 运行于 `848x480@30` 对齐模式，开启红外散斑投射并关闭 `hole_filling_filter`；触发拍照后连采 **5 帧**做逐像素时间中值滤波与多帧检测框共识；对上表面掩码腐蚀去飞点后，在平面二维坐标系拟合最小外接矩形求**几何中心**（不受局部反光孔洞与透视密度偏差拉偏）。
+1. **视觉侧降噪与去偏**：Gemini 336L 运行于 `848x480@30` `aligned` 模式（`enable_frame_sync:=true`、`depth_registration:=true`、`enable_depth_scale:=true`），关闭 `spatial` / `temporal` / `hole_filling` 等插值后处理以保留边缘原始深度；触发拍照后连采 **5 帧**做逐像素时间中值滤波与多帧检测框共识；对上表面掩码腐蚀去飞点后，在平面二维坐标系拟合最小外接矩形求**几何中心**（不受局部反光孔洞与透视密度偏差拉偏）。
 2. **机械臂矫正建议**：底盘停稳后再调用 `/rgbd_arm/capture`；将 `/rgbd_arm/targets` 给出的相机光学系坐标通过手眼标定 TF 转换到机械臂基座系后，直接用于补偿底盘 `±50 mm` XY 误差。
