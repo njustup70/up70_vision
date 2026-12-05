@@ -29,7 +29,7 @@ class ArmVisionClient(Node):
     def _on_targets(self, msg: ArmTargets):
         self.latest_msg = msg
         self.get_logger().info(
-            f'收到 /rgbd_arm/targets ({msg.header.frame_id}): '
+            f'收到 /rgbd_arm/targets ({msg.header.frame_id}, timestamp_ns={msg.timestamp_ns}): '
             f'left_top=({msg.left_top_valid}, {msg.left_top_center.x:.4f}, '
             f'{msg.left_top_center.y:.4f}, {msg.left_top_center.z:.4f})m | '
             f'right_top=({msg.right_top_valid}, {msg.right_top_center.x:.4f}, '

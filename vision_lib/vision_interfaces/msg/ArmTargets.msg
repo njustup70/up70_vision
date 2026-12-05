@@ -1,6 +1,9 @@
 # 俯视机械臂视觉输出：左右塔顶上表面中心（相机光学系，单位米）及左右地面物块摆放状况编号。
 std_msgs/Header header
 
+# 图像采集时间戳（纳秒，与 header.stamp 一致，取代表帧深度图时间戳）
+int64 timestamp_ns
+
 # 1. 左右两个塔顶上表面中心坐标（相对于相机光学坐标系：X向右、Y向下、Z向前，单位：m）
 bool left_top_valid
 geometry_msgs/Point left_top_center

@@ -49,6 +49,7 @@ class ArmTargetsPublisher:
 
         msg = ArmTargets()
         msg.header = header
+        msg.timestamp_ns = stamp
 
         lt = scene['left_top']
         msg.left_top_valid = bool(lt['valid'])
