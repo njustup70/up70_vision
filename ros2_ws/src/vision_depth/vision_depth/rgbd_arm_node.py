@@ -21,11 +21,16 @@ from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
 from std_srvs.srv import SetBool, Trigger
 
-from .arm_pipeline import ArmPipeline, load_arm_config, render_arm_result, save_arm_snapshot
+from .arm_pipeline import (
+    ArmPipeline,
+    checked_detector,
+    info_dict,
+    load_arm_config,
+    render_arm_result,
+    save_arm_snapshot,
+)
 from .arm_publish import ArmTargetsPublisher
-from .rgbd_side_viewer import checked_detector
 from .sensor_qos import sensor_qos
-from .side_pipeline import info_dict
 from .side_sync import LatestWorker, RgbdSynchronizer
 
 

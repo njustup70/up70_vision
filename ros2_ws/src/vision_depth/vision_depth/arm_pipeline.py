@@ -7,6 +7,7 @@
 
 from dataclasses import asdict
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -28,14 +29,79 @@ from vision.depth.arm_overhead import (
 )
 from vision.depth.rgbd import RgbdRectifier
 from vision.depth.surface import draw_detection_label, draw_review_box
+from vision.yolo import YoloDetector
 from vision.yolo.color_check import judge_overhead_layout
 from vision.yolo.pipeline import ColorConfig
 
 from .color_config import load_color_config
-from .side_pipeline import colorize_depth, image_array
+from .image_decode import image_array
 
 _TOWER_MASK_COLOR = (0, 255, 255)   # BGR 黄色：塔顶上表面内点
 _GROUND_MASK_COLOR = (255, 190, 0)  # BGR 青蓝：地面物块上表面内点
+
+
+def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
+    """预热并核对支持的 ONNX 输出，缺模型/类名/不匹配维度均明确失败。"""
+    path = Path(weights).expanduser()
+    if not path.is_file():
+        raise ValueError(f'model not found: {path}')
+    detector = YoloDetector(
+        str(path), imgsz=imgsz, conf=conf, iou=iou,
+        classes=classes, class_names=names, max_detections=max_detections,
+    )
+    detector.detect(np.zeros((imgsz, imgsz, 3), np.uint8))
+    class_map = dict(enumerate(names)) if names else detector._names
+    if not class_map or sorted(class_map) != list(range(len(class_map))):
+        raise ValueError('provide complete class_names or compatible model class metadata')
+    shape = tuple(detector._net.forward().shape)
+    channels = 4 + len(class_map)
+    candidates = sum((imgsz // stride) ** 2 for stride in (8, 16, 32))
+    if shape not in ((1, channels, candidates), (1, candidates, channels)):
+        raise ValueError(f'unsupported ONNX output {shape}; require dense 4+nc, N={candidates}')
+    if classes and any(c not in class_map for c in classes):
+        raise ValueError('requested class id absent from model')
+    metadata = {
+        'path': str(path.resolve()),
+        'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+        'imgsz': imgsz, 'conf': conf, 'iou': iou, 'classes': classes,
+        'class_names': class_map, 'output_shape': shape,
+        'output_layout': 'dense_yolo_4_plus_nc_strides_8_16_32', 'backend': 'opencv_cpu',
+    }
+    return detector, metadata
+
+
+def info_dict(msg):
+    """提取不包含逐帧变化时间戳的相机内参快照。"""
+    roi = getattr(msg, 'roi', None)
+    if (
+        getattr(msg, 'binning_x', 0) > 1
+        or getattr(msg, 'binning_y', 0) > 1
+        or (
+            roi and (
+                roi.x_offset or roi.y_offset
+                or roi.width not in (0, msg.width)
+                or roi.height not in (0, msg.height)
+            )
+        )
+    ):
+        raise ValueError('binned or cropped CameraInfo not supported')
+    return {
+        'width': int(msg.width), 'height': int(msg.height),
+        'frame_id': str(msg.header.frame_id),
+        'distortion_model': str(msg.distortion_model),
+        'k': [float(v) for v in msg.k], 'd': [float(v) for v in msg.d],
+        'r': [float(v) for v in msg.r], 'p': [float(v) for v in msg.p],
+    }
+
+
+def colorize_depth(depth, max_mm=2000):
+    """以固定 0–2000 mm 色标显示深度；零值涂黑，超过上限的值饱和。"""
+    if depth.ndim != 2 or depth.dtype != np.uint16 or max_mm <= 0:
+        raise ValueError('depth must be uint16 mm and max_mm positive')
+    scaled = np.clip(depth.astype(np.float32) * (255.0 / max_mm), 0, 255).astype(np.uint8)
+    colored = cv2.applyColorMap(scaled, cv2.COLORMAP_JET)
+    colored[depth == 0] = 0
+    return colored
 
 
 def load_arm_config(path: str | Path) -> tuple[dict[str, int], OverheadParams, dict, ColorConfig, dict]:
