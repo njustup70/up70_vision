@@ -307,6 +307,11 @@ class ArmPipeline:
             self.mapping,
             has_ground_plane=(ground_plane is not None),
         )
+        for obj, dec in zip(objects, scene.get('decisions', [])):
+            obj['role'] = dec.get('role')
+            obj['assigned_slot'] = dec.get('assigned_slot')
+            if dec.get('rejected_reason'):
+                obj['rejected_reason'] = dec['rejected_reason']
         t3 = time.monotonic()
 
         return {
@@ -364,13 +369,24 @@ def render_arm_result(
         depth_image = result['depth_color'].copy()
 
     for idx, obj in enumerate(result['objects']):
-        if overlay and obj.get('top_mask') is not None and obj.get('status') == 'ok':
+        active = obj.get('status') == 'ok' and (
+            obj.get('assigned_slot') is not None or not obj.get('rejected_reason')
+        )
+        if overlay and active and obj.get('top_mask') is not None:
             mask = obj['top_mask'] > 0
             tint = _TOWER_MASK_COLOR if obj.get('role') == 'tower_top' else _GROUND_MASK_COLOR
             image[mask] = (image[mask].astype(float) * 0.65 + np.array(tint) * 0.35).astype(np.uint8)
+        if obj.get('assigned_slot'):
+            label_cls = f"{obj.get('role') or obj['class_name']}[{obj['assigned_slot']}]"
+        elif obj.get('rejected_reason'):
+            label_cls = f"rej:{obj['rejected_reason']}"
+        elif obj.get('status') != 'ok':
+            label_cls = f"{obj['class_name']}:{obj.get('reason', 'rej')}"
+        else:
+            label_cls = obj.get('role') or obj['class_name']
         det_info = {
             'bbox_xyxy': obj['bbox_xyxy'],
-            'class_name': obj.get('role') or obj['class_name'],
+            'class_name': label_cls,
             'score': obj['score'],
         }
         draw_review_box(image, obj['bbox_xyxy'])
@@ -378,7 +394,7 @@ def render_arm_result(
         if depth_image is not None:
             draw_review_box(depth_image, obj['bbox_xyxy'])
             draw_detection_label(depth_image, det_info, idx)
-        if obj.get('center_px') is not None:
+        if active and obj.get('center_px') is not None:
             pt = tuple(round(v) for v in obj['center_px'])
             for color, size, thick in (((0, 0, 0), 22, 6), ((255, 255, 255), 20, 4), ((255, 0, 255), 18, 2)):
                 cv2.drawMarker(image, pt, color, cv2.MARKER_CROSS, size, thick)
