@@ -131,12 +131,18 @@ def load_arm_config(path: str | Path) -> tuple[dict[str, int], OverheadParams, d
         ('ground_min_height_m', 'ground_min_height_mm'),
         ('min_object_height_m', 'min_object_height_mm'),
         ('nominal_ground_z_m', 'nominal_ground_z_mm'),
+        ('max_object_z_m', 'max_object_z_mm'),
         ('x_split_m', 'x_split_mm'),
     )
     for m_key, mm_key in meter_to_mm:
         if m_key in ov:
             val_m = float(ov.pop(m_key))
             ov[mm_key] = val_m * 1000.0
+    if 'nominal_ground_normal' in ov:
+        norm_seq = ov.pop('nominal_ground_normal')
+        if not isinstance(norm_seq, (list, tuple)) or len(norm_seq) != 3:
+            raise ValueError(f'{cfg_path}: nominal_ground_normal must be a 3-element list')
+        ov['nominal_ground_normal'] = tuple(float(v) for v in norm_seq)
     params = OverheadParams(**ov)
     params.validate()
 
@@ -227,7 +233,11 @@ class ArmPipeline:
                 }
                 for d in dets
             ])
-        consensus = merge_burst_detections(per_frame_dets)
+        consensus = merge_burst_detections(
+            per_frame_dets,
+            suppress_iou_thresh=self.params.dedup_box_iou,
+            contain_thresh=self.params.dedup_box_contain,
+        )
         t2 = time.monotonic()
 
         h, w = fused_depth.shape

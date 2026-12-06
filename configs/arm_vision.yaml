@@ -26,14 +26,24 @@ overhead:
   ground_min_height_m: 0.08
   min_object_height_m: 0.06
 
-  # 相机到地面的兜底标称距离（m）。0.0 表示仅使用背景地面 RANSAC 自动拟合；
-  # 若视野里地面几乎被遮满，可填实测相机离地高度（例如 1.60）。
+  # 相机到地面的兜底标称距离（m）与标称地面法向（相机光学系：X右、Y下、Z前）。
+  # nominal_ground_z_m 为 0.0 表示仅使用背景地面 RANSAC 自动拟合；
+  # 强烈建议按实测支架离地高度填写（例如 1.60），避免地面被遮挡时退化为无地面模式。
   nominal_ground_z_m: 0.0
+  nominal_ground_normal: [0.0, 0.0, -1.0]
 
-  # 仅检测到单个目标时按光学系 X 与 x_split_m 划分左右（m），0.0 表示光轴中心。
+  # 无地面平面时生效的工作区深度上限（m），排除 > 2.0 m 的远景背景干扰深度分层。
+  max_object_z_m: 2.0
+
+  # 仅检测到单个目标或同侧多目标时，按光学系 X 与 x_split_m 划分左右（m），0.0 表示光轴中心。
   x_split_m: 0.0
 
-  # 深度滤波、平面拟合与边界去飞点参数
+  # 连拍与俯视去重参数（通用双类权重包含度抑制 + 3D 水平中心去重）
+  dedup_box_iou: 0.55
+  dedup_box_contain: 0.65
+  dedup_xy_mm: 130.0
+
+  # 深度滤波、框内多平面剥离、可抓性门控与边界去飞点参数
   min_burst_valid_ratio: 0.5
   min_depth_mm: 150.0
   max_depth_mm: 4000.0
@@ -43,7 +53,15 @@ overhead:
   plane_thresh_mm: 6.0
   plane_iters: 200
   min_top_points: 60
-  max_top_tilt_deg: 45.0
+  max_top_tilt_deg: 18.0
+  max_planes: 3
+  plane_conflict_height_mm: 40.0
+  min_top_extent_mm: 120.0
+  max_top_extent_mm: 430.0
+  max_top_aspect_ratio: 1.65
+  min_top_fill_ratio: 0.68
+  center_support_radius_mm: 25.0
+  min_center_support_ratio: 0.50
   size_split_mm: 275.0
   depth_gap_fallback_mm: 200.0
 

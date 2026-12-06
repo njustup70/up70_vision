@@ -52,7 +52,12 @@ class OverheadParams:
     ground_min_inlier_ratio: float = 0.35
     ground_min_nz: float = 0.5
     nominal_ground_z_mm: float = 0.0
+    nominal_ground_normal: tuple[float, float, float] = (0.0, 0.0, -1.0)
+    max_object_z_mm: float = 2000.0
     box_dilate_px: int = 10
+
+    dedup_box_iou: float = 0.55
+    dedup_box_contain: float = 0.65
 
     min_object_height_mm: float = 60.0
     top_slab_mm: float = 30.0
@@ -61,7 +66,15 @@ class OverheadParams:
     plane_thresh_mm: float = 6.0
     plane_iters: int = 200
     min_top_points: int = 60
-    max_top_tilt_deg: float = 45.0
+    max_top_tilt_deg: float = 18.0
+    max_planes: int = 3
+    plane_conflict_height_mm: float = 40.0
+    min_top_extent_mm: float = 120.0
+    max_top_extent_mm: float = 430.0
+    max_top_aspect_ratio: float = 1.65
+    min_top_fill_ratio: float = 0.68
+    center_support_radius_mm: float = 25.0
+    min_center_support_ratio: float = 0.50
     seed: int = 0
 
     top_nominal_mm: float = 200.0
@@ -71,6 +84,7 @@ class OverheadParams:
     ground_min_height_mm: float = 80.0
     tower_min_height_mm: float = 400.0
     x_split_mm: float = 0.0
+    dedup_xy_mm: float = 130.0
     depth_gap_fallback_mm: float = 200.0
 
     def validate(self) -> None:
@@ -87,12 +101,34 @@ class OverheadParams:
             raise ValueError("min point thresholds must be >= 3")
         if not 0.0 < self.max_top_tilt_deg < 90.0:
             raise ValueError("max_top_tilt_deg must be in (0, 90)")
+        if self.max_planes < 1:
+            raise ValueError("max_planes must be >= 1")
         if self.erode_px < 0 or self.box_dilate_px < 0 or self.seed < 0:
             raise ValueError("erode_px, box_dilate_px, seed must be >= 0")
         if self.tower_min_height_mm <= self.ground_min_height_mm:
             raise ValueError("tower_min_height_mm must exceed ground_min_height_mm")
         if not math.isfinite(self.nominal_ground_z_mm) or self.nominal_ground_z_mm < 0:
             raise ValueError("nominal_ground_z_mm must be >= 0")
+        normal_arr = np.asarray(self.nominal_ground_normal, dtype=np.float64)
+        if normal_arr.shape != (3,) or not np.isfinite(normal_arr).all():
+            raise ValueError("nominal_ground_normal must be a finite 3-vector")
+        norm = float(np.linalg.norm(normal_arr))
+        if norm <= 1e-6 or abs(float(normal_arr[2]) / norm) < self.ground_min_nz:
+            raise ValueError("nominal_ground_normal must be non-zero and roughly vertical")
+        if not math.isfinite(self.max_object_z_mm) or self.max_object_z_mm <= self.min_depth_mm:
+            raise ValueError("max_object_z_mm must exceed min_depth_mm")
+        if not 0.0 < self.dedup_box_iou <= 1.0 or not 0.0 < self.dedup_box_contain <= 1.0:
+            raise ValueError("dedup_box_iou and dedup_box_contain must be in (0, 1]")
+        if self.min_top_extent_mm <= 0 or self.max_top_extent_mm <= self.min_top_extent_mm:
+            raise ValueError("invalid min_top_extent_mm / max_top_extent_mm")
+        if self.max_top_aspect_ratio < 1.0:
+            raise ValueError("max_top_aspect_ratio must be >= 1.0")
+        if not 0.0 < self.min_top_fill_ratio <= 1.0:
+            raise ValueError("min_top_fill_ratio must be in (0, 1]")
+        if self.center_support_radius_mm <= 0 or not 0.0 <= self.min_center_support_ratio <= 1.0:
+            raise ValueError("invalid center support parameters")
+        if self.plane_conflict_height_mm < 0 or self.dedup_xy_mm < 0:
+            raise ValueError("plane_conflict_height_mm and dedup_xy_mm must be >= 0")
 
 
 @dataclass(frozen=True)
@@ -146,28 +182,97 @@ def temporal_median_depth(
     return np.where(cnt >= req, med, 0).astype(np.uint16)
 
 
-def _box_iou(a: Sequence[int], b: Sequence[int]) -> float:
+def _box_area(box: Sequence[int]) -> float:
+    return float(max(0, box[2] - box[0]) * max(0, box[3] - box[1]))
+
+
+def _box_intersection(a: Sequence[int], b: Sequence[int]) -> float:
     ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
     ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
     iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
-    inter = iw * ih
+    return float(iw * ih)
+
+
+def _box_iou(a: Sequence[int], b: Sequence[int]) -> float:
+    inter = _box_intersection(a, b)
     if inter <= 0:
         return 0.0
-    area_a = max(0, a[2] - a[0]) * max(0, a[3] - a[1])
-    area_b = max(0, b[2] - b[0]) * max(0, b[3] - b[1])
-    return float(inter / max(1e-6, area_a + area_b - inter))
+    union = _box_area(a) + _box_area(b) - inter
+    return float(inter / max(1e-6, union))
+
+
+def _box_containment(a: Sequence[int], b: Sequence[int]) -> float:
+    """计算两框包含度 inter_area / min(area_a, area_b)，用于拦截嵌套重框。"""
+    inter = _box_intersection(a, b)
+    if inter <= 0:
+        return 0.0
+    min_area = min(_box_area(a), _box_area(b))
+    return float(inter / max(1e-6, min_area))
+
+
+def _prefer_box(a: dict, b: dict, contain_thresh: float) -> dict:
+    """重叠/嵌套两框冲突时选择保留框：合理分数差内优先保留完整包含物体的大框。"""
+    sa, sb = float(a.get("score", 0.0)), float(b.get("score", 0.0))
+    aa, ab = _box_area(a["bbox_xyxy"]), _box_area(b["bbox_xyxy"])
+    contain = _box_containment(a["bbox_xyxy"], b["bbox_xyxy"])
+    if contain >= contain_thresh and max(aa, ab) >= 1.25 * max(1.0, min(aa, ab)):
+        big, small = (a, b) if aa >= ab else (b, a)
+        s_big, s_small = float(big.get("score", 0.0)), float(small.get("score", 0.0))
+        area_ratio = max(aa, ab) / max(1.0, min(aa, ab))
+        if s_big >= s_small - 0.20 and area_ratio <= 4.0:
+            return big
+    return a if sa >= sb else b
+
+
+def suppress_overhead_overlaps(
+    detections: Sequence[dict],
+    iou_thresh: float = 0.55,
+    contain_thresh: float = 0.65,
+) -> list[dict]:
+    """俯视专用跨类去重（IoU + 包含度抑制），消除通用权重同物嵌套框。"""
+    if len(detections) <= 1:
+        return [dict(d) for d in detections]
+
+    # 按得分与面积综合降序遍历，并用 _prefer_box 保持配对优选一致。
+    ordered = sorted(
+        (dict(d) for d in detections),
+        key=lambda d: (-float(d.get("score", 0.0)), -_box_area(d["bbox_xyxy"])),
+    )
+    kept: list[dict] = []
+    for cand in ordered:
+        cand_box = cand["bbox_xyxy"]
+        replaced = False
+        drop_cand = False
+        for i, existing in enumerate(kept):
+            ex_box = existing["bbox_xyxy"]
+            if _box_iou(cand_box, ex_box) >= iou_thresh or _box_containment(cand_box, ex_box) >= contain_thresh:
+                winner = _prefer_box(existing, cand, contain_thresh)
+                if winner is cand:
+                    kept[i] = cand
+                    replaced = True
+                else:
+                    drop_cand = True
+                break
+        if not drop_cand and not replaced:
+            kept.append(cand)
+    kept.sort(key=lambda d: -float(d.get("score", 0.0)))
+    return kept
 
 
 def merge_burst_detections(
     frames_detections: Sequence[Sequence[dict]],
     iou_thresh: float = 0.45,
+    suppress_iou_thresh: float = 0.55,
+    contain_thresh: float = 0.65,
 ) -> list[dict]:
-    """跨连拍多帧按 IoU 聚合检测框，取中位框坐标并过滤偶发单帧误检。"""
+    """跨连拍多帧按 IoU 聚合检测框，取中位框坐标并做俯视跨类包含度去重。"""
     n_frames = len(frames_detections)
     if n_frames == 0:
         return []
     if n_frames == 1:
-        return [dict(row) for row in frames_detections[0]]
+        return suppress_overhead_overlaps(
+            frames_detections[0], iou_thresh=suppress_iou_thresh, contain_thresh=contain_thresh
+        )
 
     clusters: list[dict] = []
     for frame_idx, dets in enumerate(frames_detections):
@@ -218,8 +323,18 @@ def merge_burst_detections(
             "class_name": best_cls[1],
             "score": float(np.median(c["scores"])),
         })
-    merged.sort(key=lambda d: -d["score"])
-    return merged
+    return suppress_overhead_overlaps(
+        merged, iou_thresh=suppress_iou_thresh, contain_thresh=contain_thresh
+    )
+
+
+def _nominal_ground_unit(params: OverheadParams) -> np.ndarray:
+    """归一化标称地面法向，固定朝向相机侧（nz < 0）。"""
+    n = np.asarray(params.nominal_ground_normal, dtype=np.float64)
+    n = n / np.linalg.norm(n)
+    if n[2] > 0:
+        n = -n
+    return n
 
 
 def estimate_ground_plane(
@@ -272,9 +387,11 @@ def estimate_ground_plane(
                 pass
 
     if params.nominal_ground_z_mm > 0:
+        nominal_n = _nominal_ground_unit(params)
+        nominal_d = float(-nominal_n[2] * params.nominal_ground_z_mm)
         return GroundPlane(
-            np.array([0.0, 0.0, -1.0], dtype=np.float64),
-            float(params.nominal_ground_z_mm),
+            nominal_n,
+            nominal_d,
             1.0,
             "nominal",
         )
@@ -351,8 +468,11 @@ def measure_overhead_top(
         h_top = float(np.percentile(obj_h, 95))
         slab_keep = obj_h >= (h_top - params.top_slab_mm)
     else:
-        obj_pts = points
-        obj_uv = uv
+        in_range = points[:, 2] <= params.max_object_z_mm
+        if np.count_nonzero(in_range) < params.min_top_points:
+            return {"status": "no_plane", "reason": "beyond_max_object_z"}, empty_mask
+        obj_pts = points[in_range]
+        obj_uv = uv[in_range]
         z_top = float(np.percentile(obj_pts[:, 2], 5))
         slab_keep = obj_pts[:, 2] <= (z_top + params.top_slab_mm)
 
@@ -414,7 +534,7 @@ def measure_overhead_top(
     d_final = float(-normal @ p0)
 
     # 校验上表面倾角（防止将竖直侧面误判成上表面）。
-    ref_up = ground_plane.normal if ground_plane is not None else np.array([0.0, 0.0, -1.0])
+    ref_up = ground_plane.normal if ground_plane is not None else _nominal_ground_unit(params)
     cos_tilt = min(1.0, abs(float(normal @ ref_up)))
     tilt_deg = math.degrees(math.acos(cos_tilt))
     if tilt_deg > params.max_top_tilt_deg:
@@ -517,6 +637,11 @@ def classify_overhead_scene(
     use_height = has_ground_plane and all(
         obj.get("height_above_ground_mm") is not None for obj in valid_objs
     )
+    if not use_height and params.max_object_z_mm > 0:
+        valid_objs = [
+            obj for obj in valid_objs
+            if float(obj["center_mm"][2]) <= params.max_object_z_mm
+        ]
     if use_height:
         for obj in valid_objs:
             h_mm = float(obj["height_above_ground_mm"])
