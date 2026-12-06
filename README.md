@@ -9,7 +9,7 @@
 共用 Docker 环境基于 **ROS 2 Humble**，默认支持 Gemini 336L；需要海康时通过 `WITH_MVS=1` 加装 SDK。
 完整设备、窗口和构建说明见 [共用相机容器](.devcontainer/README.md)。
 
-先从搭档处取得 `yolov8n_mix4.onnx` 与同名 `.names.json` 放入 `knowledge/models/`，
+先从搭档处取得 `yolov8n_v9clean.onnx` 与同名 `.names.json` 放入 `knowledge/models/`，
 两者不随 Git 分发。模型为 CPU 推理，类别是 `block`、`top`。
 
 从仓库根目录构建并进入 Gemini 容器：
@@ -75,7 +75,7 @@ python -m vision live --set detector.name=aruco --set input.source=camera \
 
 # 实时 YOLO（2 类：block/top）+ HSV 判色；窗口卡就加 --max-fps 4~6
 python -m vision live --set detector.name=yolo \
-  --set detector.yolo.weights=knowledge/models/yolov8n_mix4.onnx \
+  --set detector.yolo.weights=knowledge/models/yolov8n_v9clean.onnx \
   --set input.source=camera --set input.camera.exposure_us=20000 --max-fps 5
 
 # 批处理（读完再汇总）：判色 18 块 / ArUco / YOLO

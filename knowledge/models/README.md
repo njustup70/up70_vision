@@ -3,14 +3,15 @@
 这个目录放**模型文件**，内容全部被 `.gitignore` 忽略（`*.onnx` / `*.pt`），
 所以仓库里只有这份说明，克隆下来是空的。
 
-## 当前模型（2026-11-01）
+## 当前模型（2026-12-06）
 
 权重都不进 Git；换机器要单独拷 **`.onnx` + 同名 `.names.json`**，并记录 SHA-256。
 
 | 模型 | 用途 | 说明 |
 |---|---|---|
-| `yolov8n_mix4.onnx` | RGB-D 侧面查看器默认 | 类别 `0=block`、`1=top`，640；**文件名是历史槽位名**，当前内容为 v9clean（2026-11-29 替换），接口经离线校验、真机效果待复核，不要假设与旧 mix4 等价 |
-| `yolov8n_v4.onnx` | **2D 当前最好** | 在 mix4 基础上加 g7 新场次；v3 test mAP50 0.905 / P0.937 / R0.825；接 RGB-D 前需和深度侧联调 |
+| `yolov8n_v9clean.onnx` | **RGB-D 默认**（侧视与俯视） | 类别 `0=block`、`1=top`，640；训练于 `data/yolo_real_v9`；受控集 F1 0.978，旧 test 斜视组有 top→block 偏置（2026-12-06 核对） |
+| `yolov8n_mix4.onnx` | 历史对照 | **真正的 mix4**（训练于 `data/yolo_mix3`）；`progress.md`、训练记录里的 mix4 结论对应这份，只用于复现旧结果 |
+| `yolov8n_v4.onnx` | **2D 当前最好**（保留本地） | 在 mix4 基础上加 g7 新场次；v3 test mAP50 0.905 / P0.937 / R0.825；接 RGB-D 前需和深度侧联调 |
 | `yolov8n_v3_aug2.onnx` | 2D 回退 | 90° 增广版，mAP50 0.891 |
 | `yolov8n_mix2.onnx` | 历史对照 | 只在复现旧结果时用 |
 
@@ -18,13 +19,16 @@
 `knowledge/docs/整机联调说明.md` 与 2D 联调说明都引用这里，不各自复述）：
 
 ```text
-ca1cf4ca9b934290cc176f318b237a9c1eeb11b5fd79b98e4d4e2f687ff45911  yolov8n_mix4.onnx
+ca1cf4ca9b934290cc176f318b237a9c1eeb11b5fd79b98e4d4e2f687ff45911  yolov8n_v9clean.onnx
+81b473df621397bd67d4e2fe880dd0234d43cd42cc84443f4ddc873caee3621c  yolov8n_v9clean.names.json
+f5f43f20445efac80da541806424240aadc6b1c2ab13042d4660e31ca3814794  yolov8n_mix4.onnx
 81b473df621397bd67d4e2fe880dd0234d43cd42cc84443f4ddc873caee3621c  yolov8n_mix4.names.json
 fc3e423d32d307e91d626a079874302b499c6d15066cee62a81df3a1855a5410  yolov8n_v4.onnx
 81b473df621397bd67d4e2fe880dd0234d43cd42cc84443f4ddc873caee3621c  yolov8n_v4.names.json
 ```
 
-> **2026-11-29 权重替换**：侧视默认槽位 `yolov8n_mix4.onnx` 的内容已换成 v9clean，输出 `(1,6,8400)`、类名不变，hash 由 `f5f43f2…` 变为 `ca1cf4c…`。文件名未改：仓库与交付包内共 40 余处引用该槽位名，且 `vision/depth/docs/progress.md` 等历史记录里的 mix4 结论不应追改，因此替换事实只在本文件 hash 与交付包 `models/SHA256SUMS` 体现。旧 mix4 的真机验证结论不适用于新权重。
+> **2026-12-06 名称与内容统一**：默认权重改为 `yolov8n_v9clean.onnx`（hash `ca1cf4c…`），不再用 `mix4` 这个名字承载 v9 内容；`yolov8n_mix4.onnx` 已恢复为真正的 mix4（`f5f43f2…`）。仓库与交付包内的**活跃引用**（`configs/default.yaml`、`vision/config/schema.py`、`vision/yolo/detector.py`、`ros2_ws` 的 YAML 与节点默认值、`lab/export_driverlogic.py`、各 `SHA256SUMS`、交付手册）已同步改到 v9clean；`vision/depth/docs/progress.md`、`knowledge/docs/YOLO训练与评测记录.md` 等**历史记录**里的 mix4 指旧权重，按原样保留、不追改。
+
 
 > 两个 `.names.json` 内容相同（都是 `0=block`、`1=top`），所以 hash 一样；但文件仍要成对拷贝。
 

@@ -122,7 +122,7 @@ python -m colcon build --packages-up-to vision_depth --symlink-install
 source install/setup.bash
 cd ..
 ros2 launch vision_depth rgbd_side_viewer.launch.py \
-  weights:=$PWD/knowledge/models/yolov8n_mix4.onnx
+  weights:=$PWD/knowledge/models/yolov8n_v9clean.onnx
 ```
 
 后续终端仍需 source ROS、该虚拟环境和 `ros2_ws/install/setup.bash`，从仓库根启动。`ros2 run` 可执行文件的 Python 应与构建环境一致。权重和同名 `.names.json` 留在本地，不入 Git；没有文件就报错，不自动下载其他模型。默认加载本机的 mix4：0=block、1=top，640 输入，置信度 0.45，NMS IoU 0.45，保留全部类别。模型类名不证明平面的物理含义。

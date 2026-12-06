@@ -15,7 +15,7 @@
 用法（仓库根执行）
     PYTHONPATH=. ~/.venvs/vision/bin/python lab/eval_postprocess.py \
         --data data/yolo_real_v5 --split test \
-        --model knowledge/models/yolov8n_mix4.onnx --conf 0.45
+        --model knowledge/models/yolov8n_v9clean.onnx --conf 0.45
 
     只看某几条规则：
     ... --only default,shape
@@ -118,7 +118,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="检出后过滤的收益评测")
     ap.add_argument("--data", default="data/yolo_real_v5")
     ap.add_argument("--split", default="test")
-    ap.add_argument("--model", default="knowledge/models/yolov8n_mix4.onnx")
+    ap.add_argument("--model", default="knowledge/models/yolov8n_v9clean.onnx")
     ap.add_argument("--conf", type=float, default=0.45)
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--only", default="", help="只跑这些名字，逗号分隔（默认全部）")

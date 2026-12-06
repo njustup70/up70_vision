@@ -121,7 +121,7 @@ def compare(ref: dict, other: dict) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="CPU / GPU 推理耗时与一致性对比")
-    parser.add_argument("--weights", default="knowledge/models/yolov8n_mix4.onnx")
+    parser.add_argument("--weights", default="knowledge/models/yolov8n_v9clean.onnx")
     parser.add_argument("--images", default=DEFAULT_IMAGES, help="图片目录或通配符")
     parser.add_argument("--limit", type=int, default=15, help="最多测几张（默认 15）")
     parser.add_argument("--devices", default="cpu,cuda", help="逗号分隔：cpu,cuda")

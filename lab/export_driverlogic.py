@@ -14,7 +14,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVERLOGIC_REVISION = 'e5b2a2c4fb31e9cce12b1452a0e8459f93732514'
-MODEL_FILES = ('yolov8n_mix4.onnx', 'yolov8n_mix4.names.json')
+MODEL_FILES = ('yolov8n_v9clean.onnx', 'yolov8n_v9clean.names.json')
 EXCLUDED_DEPTH_CONFIGS = {'fastdds_shm_only.xml', 'camera_params.yaml'}
 EXCLUDED_DEPTH_LAUNCHES = {'camera_only.launch.py'}
 
@@ -31,7 +31,7 @@ def _copy_rewritten_weights(source, target):
     """复制文本文件并将默认权重路径切换为交付包的 models/ 相对路径。"""
     _copy(source, target)
     text = target.read_text(encoding='utf-8')
-    updated = text.replace('knowledge/models/yolov8n_mix4.onnx', 'models/yolov8n_mix4.onnx')
+    updated = text.replace('knowledge/models/yolov8n_v9clean.onnx', 'models/yolov8n_v9clean.onnx')
     if updated != text:
         target.write_text(updated, encoding='utf-8')
 
@@ -81,7 +81,7 @@ def export_bundle(out, model_dir=None):
                 raise ValueError(f'missing or invalid model asset: {source}')
         names = json.loads((model_dir/MODEL_FILES[1]).read_text(encoding='utf-8'))
         if names not in ({'0': 'block', '1': 'top'}, ['block', 'top']):
-            raise ValueError('mix4 names must be 0=block, 1=top')
+            raise ValueError('model names must be 0=block, 1=top')
     out.parent.mkdir(parents=True, exist_ok=True)
     out.mkdir(exist_ok=False)
     try:
@@ -156,7 +156,7 @@ def main(argv=None):
     """解析导出参数，成功返回 0、输入或文件错误返回 2。"""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--out', required=True, help='new output directory; never overwritten')
-    parser.add_argument('--model-dir', help='optional directory with both mix4 model files')
+    parser.add_argument('--model-dir', help='optional directory with both model files')
     args = parser.parse_args(argv)
     try:
         out = export_bundle(args.out, args.model_dir)

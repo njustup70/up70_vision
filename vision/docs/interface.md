@@ -356,7 +356,7 @@ HTTP 形态已实现：`lab/serve_2d.py`（标准库 `http.server`，常驻检�
 
 ```json
 {"api": 1, "frame_id": 12345, "image_wh": [1280, 1024],
- "model": "yolov8n_mix4@sha256:f5f43f20445efac80da541806424240aadc6b1c2ab13042d4660e31ca3814794",
+ "model": "yolov8n_v9clean@sha256:ca1cf4ca9b934290cc176f318b237a9c1eeb11b5fd79b98e4d4e2f687ff45911",
  "config": "conf=0.45;iou=0.45;imgsz=640;classes=all",
  "infer_ms": 38.2, "detections": [], "error": null}
 ```

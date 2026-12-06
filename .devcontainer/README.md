@@ -28,7 +28,7 @@ docker compose -f .devcontainer/docker-compose.yml run --rm vision
 
 ## 启动 Gemini 或海康
 
-Gemini 先从搭档处取得 `yolov8n_mix4.onnx` 及同名 `.names.json`，放入仓库的
+Gemini 先从搭档处取得 `yolov8n_v9clean.onnx` 及同名 `.names.json`，放入仓库的
 `knowledge/models/`。模型不进入镜像，通过源码挂载提供。确认 USB、模型和窗口就绪后，在容器内运行：
 
 ```bash

@@ -148,8 +148,8 @@ def test_export_complete_hashed_and_models_separate(tmp_path):
     """交付包含 vision_lib 布局与校验和，模型与源码分开，无缓存和离线工具。"""
     model_dir = tmp_path/'models'
     model_dir.mkdir()
-    (model_dir/'yolov8n_mix4.onnx').write_bytes(b'test asset, not a runnable model')
-    (model_dir/'yolov8n_mix4.names.json').write_text('{"0":"block","1":"top"}')
+    (model_dir/'yolov8n_v9clean.onnx').write_bytes(b'test asset, not a runnable model')
+    (model_dir/'yolov8n_v9clean.names.json').write_text('{"0":"block","1":"top"}')
     out = export_bundle(tmp_path/'handoff', model_dir)
     manifest = json.loads((out/'MANIFEST.json').read_text(encoding='utf-8'))
     assert manifest['driverlogic_branch'] == 'driverLogic_2027'
@@ -169,7 +169,7 @@ def test_export_complete_hashed_and_models_separate(tmp_path):
     assert not (out/'vision_lib/vision_depth/config/fastdds_shm_only.xml').exists()
     assert not (out/'vision_lib/vision_depth/launch/camera_only.launch.py').exists()
     viewer_yaml = (out/'vision_lib/vision_depth/config/rgbd_side_viewer.yaml').read_text(encoding='utf-8')
-    assert 'models/yolov8n_mix4.onnx' in viewer_yaml
+    assert 'models/yolov8n_v9clean.onnx' in viewer_yaml
     assert 'knowledge/models/' not in viewer_yaml
     assert 'start_enabled: false' in viewer_yaml
     package_xml = (out/'vision_lib/vision_depth/package.xml').read_text(encoding='utf-8')
@@ -188,9 +188,9 @@ def test_export_missing_or_mismatched_assets_leaves_no_output(tmp_path):
     model_dir.mkdir()
     with pytest.raises(ValueError, match='model asset'):
         export_bundle(tmp_path/'missing', model_dir)
-    (model_dir/'yolov8n_mix4.onnx').write_bytes(b'test')
-    (model_dir/'yolov8n_mix4.names.json').write_text('["other"]')
-    with pytest.raises(ValueError, match='mix4 names'):
+    (model_dir/'yolov8n_v9clean.onnx').write_bytes(b'test')
+    (model_dir/'yolov8n_v9clean.names.json').write_text('["other"]')
+    with pytest.raises(ValueError, match='names must be 0=block'):
         export_bundle(tmp_path/'wrong', model_dir)
     assert not (tmp_path/'missing').exists()
     assert not (tmp_path/'wrong').exists()

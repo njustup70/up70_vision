@@ -11,7 +11,7 @@ python3 lab/export_driverlogic.py --out /tmp/rgbd-handoff \
   --model-dir knowledge/models
 ```
 
-没有本地模型时可省略 `--model-dir`，部署前另行取得配套 `yolov8n_mix4.onnx` 与 `yolov8n_mix4.names.json`。导出目录结构如下：
+没有本地模型时可省略 `--model-dir`，部署前另行取得配套 `yolov8n_v9clean.onnx` 与 `yolov8n_v9clean.names.json`。导出目录结构如下：
 
 ```text
 vision_lib/
@@ -33,7 +33,7 @@ COLCON_IGNORE
 
 将 `vision_lib/` 放到主逻辑工作空间的 `src/vision_lib/`。将 `configs/`、`models/` 和根目录的 `COLCON_IGNORE` 放到 `src/rgbd/`。有现成的同名目录时，先核对并合并本地改动。主逻辑的 `docker/R2n_compose.yml` 会挂载这三个目录，并在视觉容器中编译 `vision_depth` 和 `vision_interfaces`。
 
-把配套的 `yolov8n_mix4.onnx` 和 `yolov8n_mix4.names.json` 放到 `src/rgbd/models/`，再从该目录运行 `sha256sum -c SHA256SUMS`。视觉 YAML 的模型和 HSV 配置路径相对于启动目录解析。Compose 的工作目录已包含对应的 `models/` 和 `configs/` 挂载。
+把配套的 `yolov8n_v9clean.onnx` 和 `yolov8n_v9clean.names.json` 放到 `src/rgbd/models/`，再从该目录运行 `sha256sum -c SHA256SUMS`。视觉 YAML 的模型和 HSV 配置路径相对于启动目录解析。Compose 的工作目录已包含对应的 `models/` 和 `configs/` 挂载。
 
 在 Docker 仓库的 `codex/rgbd-camera-env` 分支上运行 `bash ros2/image_handle/rgbd/build.bash`，构建 Compose 使用的 `up70docker/rc2027:driverLogic-rgbd`。镜像预装 Python 运行依赖。使用其他 Humble 环境时，在载入 ROS 环境后执行以下命令，补齐 Python 依赖并编译 ROS 包：
 

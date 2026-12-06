@@ -60,7 +60,7 @@ ROS 的 `PYTHONPATH` 排在 venv 之前，`pytest` 会被 ROS 的 `launch` 包�
 ### 2.3 模型
 
 `.onnx` 与同名 `.names.json` **必须成对**，且都不随 Git 分发。模型清单、用途与 SHA-256 的
-唯一来源是[模型权重说明](../models/README.md)——本机 2D 默认用 `yolov8n_mix4.onnx`（640 输入，
+唯一来源是[模型权重说明](../models/README.md)——本机 2D 默认用 `yolov8n_v9clean.onnx`（640 输入，
 `0=block`、`1=top`），2D 当前最好的是 `yolov8n_v4.onnx`（v3 test mAP50 0.905）。
 
 换模型 = 改 `detector.yolo.weights` + 更新 `models/README.md` 的 hash + 双方重跑 3.2 对拍；

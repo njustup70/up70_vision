@@ -257,7 +257,7 @@ def test_depth_visualization_keeps_invalid_black_and_can_be_hidden():
     assert np.all(both[40:50, 160+80:160+90] == 0)
 
 
-@pytest.mark.parametrize('model_name', ['yolov8n_mix2', 'yolov8n_mix4'])
+@pytest.mark.parametrize('model_name', ['yolov8n_mix2', 'yolov8n_v9clean'])
 def test_real_model_output_if_ros_and_weights_available(model_name):
     """可用 ROS 和本地模型时验证真实 ONNX 输出；否则明确跳过。"""
     if not (ROOT/f'knowledge/models/{model_name}.onnx').is_file():
