@@ -588,3 +588,101 @@ def test_gui_keypress_triggers_capture_and_d435i_launch_args(monkeypatch, tmp_pa
         'max_runtime_s': '',
     })
     assert nodes[0]['parameters'][1] == {'headless': True, 'start_continuous': False, 'burst_frames': 7}
+
+
+def test_rgbd_arm_node_suppresses_nested_boxes_and_same_side_split(monkeypatch, tmp_path):
+    """验证节点默认 conf=0.55，嵌套重框不分裂为双槽，且同侧双正 X 绝不强拆左右。"""
+    if importlib.util.find_spec('rclpy') is not None:
+        pytest.skip('real rclpy installed; covered by ROS environment')
+    Trigger, _ = _install_arm_ros_stubs(monkeypatch)
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / 'ros2_ws/src/vision_depth'))
+    importlib.invalidate_caches()
+
+    from vision.types import Detection
+    arm_mod = importlib.import_module('vision_depth.rgbd_arm_node')
+
+    class StubDetector:
+        def detect(self, image):
+            return [
+                # 右侧嵌套重框（应被包含度抑制合并成 1 个，仅出 right_top）
+                Detection((180, 40, 240, 100), 'block', 0, 0.85),
+                Detection((186, 60, 234, 96), 'top', 1, 0.62),
+                # 右侧另一个正 X 目标（同侧两个地面块只能留 1 个，left_block 必须 invalid）
+                Detection((200, 130, 250, 180), 'top', 1, 0.90),
+                Detection((255, 135, 298, 178), 'block', 0, 0.70),
+            ]
+
+    monkeypatch.setattr(
+        arm_mod, 'checked_detector',
+        lambda *args, **kwargs: (StubDetector(), {'stub': True}),
+    )
+    orig_declare = sys.modules['rclpy.node'].Node.declare_parameter
+
+    def custom_declare(self, name, value):
+        if name == 'output_dir':
+            value = str(tmp_path / 'arm_out')
+        elif name == 'arm_config_file':
+            value = str(ROOT / 'configs/arm_vision.yaml')
+        elif name == 'burst_frames':
+            value = 1
+        orig_declare(self, name, value)
+
+    monkeypatch.setattr(sys.modules['rclpy.node'].Node, 'declare_parameter', custom_declare)
+
+    node = arm_mod.RgbdArmNode()
+    try:
+        assert node.config['conf'] == pytest.approx(0.55)
+        w, h = 320, 240
+        color = np.full((h, w, 3), 120, dtype=np.uint8)
+        depth = np.full((h, w), 1600, dtype=np.uint16)
+        depth[40:100, 180:240] = 1050
+        color[40:100, 180:240] = (0, 0, 220)
+        depth[130:180, 200:250] = 1400
+        color[130:180, 200:225] = (0, 0, 220)
+        color[130:180, 225:250] = (220, 0, 0)
+        depth[135:178, 255:298] = 1400
+        color[135:178, 255:298] = (220, 0, 0)
+
+        info, c0, d0 = _make_d435i_overhead_frame(19)
+        node.subs['/camera/color/camera_info'].cb(info)
+        node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info)
+        node.subs['/camera/color/image_raw'].cb(c0)
+        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d0)
+
+        c_msg = NS(
+            width=w, height=h, step=w * 3, encoding='bgr8', is_bigendian=False,
+            data=color.tobytes(),
+            header=NS(frame_id='camera_color_optical_frame', stamp=NS(sec=20, nanosec=0)),
+        )
+        d_msg = NS(
+            width=w, height=h, step=w * 2, encoding='16UC1', is_bigendian=False,
+            data=depth.tobytes(),
+            header=NS(frame_id='camera_color_optical_frame', stamp=NS(sec=20, nanosec=0)),
+        )
+
+        resp_box = []
+        threading.Thread(
+            target=lambda: resp_box.append(
+                node.services['/rgbd_arm/capture'].cb(Trigger.Request(), Trigger.Response())
+            ),
+            daemon=True,
+        ).start()
+        deadline = time.monotonic() + 2.0
+        while node._active_capture is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        node.subs['/camera/color/image_raw'].cb(c_msg)
+        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d_msg)
+        while not resp_box and time.monotonic() < deadline:
+            node.step()
+            time.sleep(0.01)
+
+        msgs = node.pubs['/rgbd_arm/targets'].messages
+        assert len(msgs) == 1
+        msg = msgs[0]
+        assert msg.timestamp_ns == 20_000_000_000
+        assert msg.left_top_valid is False and msg.right_top_valid is True
+        assert msg.left_block_valid is False and msg.right_block_valid is True
+        assert msg.right_block_state == 3
+    finally:
+        node.close()

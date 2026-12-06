@@ -19,7 +19,7 @@ from typing import Sequence
 import cv2
 import numpy as np
 
-from .primitives import MIN_PLANE_POINTS, backproject, fit_plane_ransac, voxel_downsample
+from .primitives import MIN_PLANE_POINTS, backproject, fit_plane_ransac, label_clusters, voxel_downsample
 from .types import Intrinsics
 
 DEFAULT_GROUND_STATE_MAPPING: dict[str, int] = {
@@ -704,67 +704,94 @@ def measure_overhead_top(
     dead_roi = dead[y1:y2, x1:x2].astype(np.uint8) * 255
     dead_touch_roi = cv2.dilate(dead_roi, np.ones((3, 3), dtype=np.uint8), iterations=1)
 
-    # 2. 框内多平面 RANSAC 剥离与逐面校验。
+    # 2. 按连通前景簇分组后再做框内多平面 RANSAC 剥离，避免跨分离物体的“架桥斜平面”。
+    roi_h, roi_w = y2 - y1, x2 - x1
+    clusters_idx: list[np.ndarray] = []
+    if ground_plane is not None:
+        fg_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        fg_mask[obj_uv[:, 1] - y1, obj_uv[:, 0] - x1] = 255
+        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+        lbl_per_pt = cc_labels[obj_uv[:, 1] - y1, obj_uv[:, 0] - x1]
+        for lbl in range(1, n_cc):
+            if int(cc_stats[lbl, cv2.CC_STAT_AREA]) >= params.min_top_points:
+                clusters_idx.append(np.nonzero(lbl_per_pt == lbl)[0])
+    else:
+        roi_depth = np.zeros((roi_h, roi_w), dtype=np.uint16)
+        roi_depth[obj_uv[:, 1] - y1, obj_uv[:, 0] - x1] = depth_mm[obj_uv[:, 1], obj_uv[:, 0]]
+        cc_labels = label_clusters(roi_depth, jump_mm=max(60.0, params.top_slab_mm * 2.0))
+        lbl_per_pt = cc_labels[obj_uv[:, 1] - y1, obj_uv[:, 0] - x1]
+        uniq, counts = np.unique(lbl_per_pt, return_counts=True)
+        for lbl, cnt in zip(uniq, counts):
+            if int(lbl) > 0 and int(cnt) >= params.min_top_points:
+                clusters_idx.append(np.nonzero(lbl_per_pt == lbl)[0])
+
+    if not clusters_idx:
+        clusters_idx = [np.arange(len(obj_pts))]
+
     rng = np.random.default_rng(params.seed)
-    remaining = np.arange(len(obj_pts))
     rounds = params.max_planes + (1 if ground_plane is None else 0)
     accepted: list[tuple[dict, np.ndarray]] = []
     rejected_tilts: list[float] = []
     rejected_geom: list[dict] = []
 
-    for _ in range(rounds):
-        cloud = obj_pts[remaining]
-        if len(cloud) < params.min_top_points:
-            break
-        down = voxel_downsample(cloud, params.leaf_mm)
-        if len(down) < MIN_PLANE_POINTS:
-            break
-        try:
-            normal, d_mm, inliers = fit_plane_ransac(down, params.plane_thresh_mm, params.plane_iters, rng)
-        except (ValueError, np.linalg.LinAlgError):
-            break
-        if np.count_nonzero(inliers) < MIN_PLANE_POINTS:
-            break
+    for comp_idx in clusters_idx:
+        comp_pts = obj_pts[comp_idx]
+        comp_uv = obj_uv[comp_idx]
+        remaining = np.arange(len(comp_pts))
 
-        local_mask_1d = np.abs(cloud @ normal + d_mm) < params.plane_thresh_mm
-        selected_idx = remaining[local_mask_1d]
-        remaining = remaining[~local_mask_1d]
-        if len(selected_idx) < params.min_top_points:
-            continue
+        for _ in range(rounds):
+            cloud = comp_pts[remaining]
+            if len(cloud) < params.min_top_points:
+                break
+            down = voxel_downsample(cloud, params.leaf_mm)
+            if len(down) < MIN_PLANE_POINTS:
+                break
+            try:
+                normal, d_mm, inliers = fit_plane_ransac(down, params.plane_thresh_mm, params.plane_iters, rng)
+            except (ValueError, np.linalg.LinAlgError):
+                break
+            if np.count_nonzero(inliers) < MIN_PLANE_POINTS:
+                break
 
-        # 粗 SVD 精化后从 obj_pts 重收集同一平面内点，避免先前剥离竖直面时吃掉共享棱边 1-2 行像素。
-        pts_sel = obj_pts[selected_idx].astype(np.float64)
-        p_sel = pts_sel.mean(axis=0)
-        _, s_sel, vt_sel = np.linalg.svd(pts_sel - p_sel, full_matrices=False)
-        if len(s_sel) < 2 or s_sel[1] <= 1e-6:
-            continue
-        n_sel = vt_sel[-1]
-        if float(n_sel @ (-p_sel)) < 0:
-            n_sel = -n_sel
-        d_sel = float(-n_sel @ p_sel)
-
-        recollect = np.abs(obj_pts @ n_sel + d_sel) < params.plane_thresh_mm
-        pts_raw = obj_pts[recollect]
-        uv_raw = obj_uv[recollect]
-        if len(pts_raw) < params.min_top_points:
-            continue
-
-        cand, mask = _evaluate_plane_candidate(
-            pts_raw, uv_raw, (x1, y1, x2, y2), (h, w),
-            intrinsics, ref_up, ground_plane, dead_touch_roi, params,
-        )
-        if cand["status"] == "ok" and mask is not None:
-            # 无地面参照时排除远低于框内最近前表面（即框内露出的地面/后景）的水平面。
-            if z_box_top is not None and (float(cand["center_mm"][2]) - z_box_top) > 150.0:
-                rejected_geom.append({"status": "rejected", "reason": "below_foreground_top"})
+            local_mask_1d = np.abs(cloud @ normal + d_mm) < params.plane_thresh_mm
+            selected_idx = remaining[local_mask_1d]
+            remaining = remaining[~local_mask_1d]
+            if len(selected_idx) < params.min_top_points:
                 continue
-            accepted.append((cand, mask))
-        else:
-            reason = str(cand.get("reason", ""))
-            if reason.startswith("excessive_top_tilt"):
-                rejected_tilts.append(float(cand.get("tilt_deg", 90.0)))
+
+            # 粗 SVD 精化后从当前连通簇重收集同一平面内点，避免先前剥离竖直面时吃掉共享棱边 1-2 行像素。
+            pts_sel = comp_pts[selected_idx].astype(np.float64)
+            p_sel = pts_sel.mean(axis=0)
+            _, s_sel, vt_sel = np.linalg.svd(pts_sel - p_sel, full_matrices=False)
+            if len(s_sel) < 2 or s_sel[1] <= 1e-6:
+                continue
+            n_sel = vt_sel[-1]
+            if float(n_sel @ (-p_sel)) < 0:
+                n_sel = -n_sel
+            d_sel = float(-n_sel @ p_sel)
+
+            recollect = np.abs(comp_pts @ n_sel + d_sel) < params.plane_thresh_mm
+            pts_raw = comp_pts[recollect]
+            uv_raw = comp_uv[recollect]
+            if len(pts_raw) < params.min_top_points:
+                continue
+
+            cand, mask = _evaluate_plane_candidate(
+                pts_raw, uv_raw, (x1, y1, x2, y2), (h, w),
+                intrinsics, ref_up, ground_plane, dead_touch_roi, params,
+            )
+            if cand["status"] == "ok" and mask is not None:
+                # 无地面参照时排除远低于框内最近前表面（即框内露出的地面/后景）的水平面。
+                if z_box_top is not None and (float(cand["center_mm"][2]) - z_box_top) > 150.0:
+                    rejected_geom.append({"status": "rejected", "reason": "below_foreground_top"})
+                    continue
+                accepted.append((cand, mask))
             else:
-                rejected_geom.append(cand)
+                reason = str(cand.get("reason", ""))
+                if reason.startswith("excessive_top_tilt"):
+                    rejected_tilts.append(float(cand.get("tilt_deg", 90.0)))
+                else:
+                    rejected_geom.append(cand)
 
     if len(accepted) >= 2:
         accepted.sort(
