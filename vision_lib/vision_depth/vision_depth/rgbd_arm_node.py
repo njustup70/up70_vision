@@ -57,7 +57,7 @@ class RgbdArmNode(Node):
             'marker_topic': '/rgbd_arm/markers',
             'weights': 'models/yolov8n_mix4.onnx',
             'imgsz': 640,
-            'conf': 0.45,
+            'conf': 0.55,
             'iou': 0.45,
             'max_detections': 32,
             'target_classes': [-1],
