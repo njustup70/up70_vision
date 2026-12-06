@@ -55,7 +55,7 @@ class RgbdArmNode(Node):
             'depth_info_topic': '/camera/depth/camera_info',
             'output_topic': '/rgbd_arm/targets',
             'marker_topic': '/rgbd_arm/markers',
-            'weights': 'models/yolov8n_mix4.onnx',
+            'weights': 'models/yolov8n_geminiarm_v2.onnx',
             'imgsz': 640,
             'conf': 0.55,
             'iou': 0.45,

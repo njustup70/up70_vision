@@ -17,7 +17,7 @@ configs/
   arm_vision.yaml    # 地面摆放数字编号映射表与塔顶高度阈值（直接改数字即可）
   color_thresholds.yaml
 models/
-  SHA256SUMS         # 配套放入 yolov8n_mix4.onnx 与 yolov8n_mix4.names.json
+  SHA256SUMS         # 配套放入 yolov8n_geminiarm_v2.onnx 与 yolov8n_geminiarm_v2.names.json
 arm_demo/
   arm_client_example.py
 ```
@@ -36,7 +36,7 @@ arm_demo/
      ```bash
      ros2 launch orbbec_camera gemini_330_series.launch.py --show-args
      ```
-2. **校验模型权重**（模型不进 Git，请将 `yolov8n_mix4.onnx` 与 `yolov8n_mix4.names.json` 放入 `models/`）：
+2. **校验模型权重**（模型不进 Git，请将 `yolov8n_geminiarm_v2.onnx` 与 `yolov8n_geminiarm_v2.names.json` 放入 `models/`）：
    ```bash
    cd models && sha256sum -c SHA256SUMS && cd ..
    ```
