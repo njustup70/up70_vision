@@ -678,3 +678,36 @@ def test_obb_roi_polygon_burst_and_diagnostic_projections():
     ])
     assert len(merged) == 1
     assert merged[0]['obb_xyxyxyxy'] == poly_hi
+
+
+def test_border_shadow_bridge_and_intact_near_dead_band_not_clipped():
+    """边缘阴影桥接到图边或贴近远景零深度带但顶面完整时，不应误报 clipped_by_border；真贴图边仍拦截。"""
+    intr = Intrinsics(fx=500.0, fy=500.0, cx=424.0, cy=240.0, width=848, height=480)
+    params = OverheadParams(nominal_ground_z_mm=850.0)
+
+    # 1. 视野中央 200mm 方块带一圈 0 深度立体阴影，且通过裂缝连到图像上/右边缘 -> 必须通过
+    depth_bridge = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+    box_mid = _draw_rotated_cube_scene(depth_bridge, None, intr, (80.0, 10.0), 200.0, 650.0, 3.0)
+    depth_bridge[box_mid[1] - 4:box_mid[3] + 4, box_mid[0] - 12:box_mid[0]] = 0
+    depth_bridge[:box_mid[1], box_mid[0] - 8:box_mid[0] - 2] = 0
+    depth_bridge[:40, box_mid[0] - 40:] = 0
+    gp_bridge = estimate_ground_plane(depth_bridge, intr, [box_mid], params=params)
+    meas_bridge, _ = measure_overhead_top(depth_bridge, intr, box_mid, ground_plane=gp_bridge, params=params)
+    assert meas_bridge['status'] == 'ok', meas_bridge
+
+    # 2. 贴近顶部大块零深度远背景带，但方块本身双边尺寸与填充率均完整 -> 不应误杀
+    depth_near = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+    box_near = _draw_rotated_cube_scene(depth_near, None, intr, (-60.0, -90.0), 200.0, 650.0, 0.0)
+    depth_near[:box_near[1], :] = 0
+    gp_near = estimate_ground_plane(depth_near, intr, [box_near], params=params)
+    meas_near, _ = measure_overhead_top(depth_near, intr, box_near, ground_plane=gp_near, params=params)
+    assert meas_near['status'] == 'ok', meas_near
+
+    # 3. 真正越过物理图像上边缘被截断（触及 row 0），即使剩余高度 >= 120mm 甚至接近完整尺寸，仍必须拦截
+    for cy_mm in (-250.0, -220.0):
+        depth_edge = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+        box_edge = _draw_rotated_cube_scene(depth_edge, None, intr, (0.0, cy_mm), 200.0, 650.0, 0.0)
+        gp_edge = estimate_ground_plane(depth_edge, intr, [box_edge], params=params)
+        meas_edge, _ = measure_overhead_top(depth_edge, intr, box_edge, ground_plane=gp_edge, params=params)
+        assert meas_edge['status'] == 'no_plane'
+        assert meas_edge['reason'] == 'clipped_by_border'

@@ -78,40 +78,76 @@ def fit_plane_ransac(points: np.ndarray, thresh_mm: float, iters: int,
     三点采样得到的平面受点噪声影响很大，所以找到内点后用它做一次最小二乘精化
     （SVD 取最小奇异向量），否则法向会在多次调用之间跳动。
     """
-    n_pts = len(points)
+    pts_f = np.asarray(points, dtype=np.float64)
+    n_pts = len(pts_f)
     if n_pts < MIN_PLANE_POINTS:
         raise ValueError(f"点太少（{n_pts}），无法拟合平面")
 
+    n_iters = max(int(iters), 1)
+    if n_pts == MIN_PLANE_POINTS:
+        idx = np.array([[0, 1, 2]], dtype=np.int64)
+    else:
+        idx = rng.integers(0, n_pts, size=(n_iters, MIN_PLANE_POINTS))
+
+    p0 = pts_f[idx[:, 0]]
+    u = pts_f[idx[:, 1]] - p0
+    v = pts_f[idx[:, 2]] - p0
+    normals = np.empty_like(u)
+    normals[:, 0] = u[:, 1] * v[:, 2] - u[:, 2] * v[:, 1]
+    normals[:, 1] = u[:, 2] * v[:, 0] - u[:, 0] * v[:, 2]
+    normals[:, 2] = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+    norms = np.sqrt((normals * normals).sum(axis=1))
+    valid = norms >= 1e-9
+
+    if not np.any(valid):
+        # 极端退化点集下按不放回三点采样再试一轮
+        valid_rows = []
+        valid_p0 = []
+        for _ in range(n_iters):
+            tri = rng.choice(n_pts, MIN_PLANE_POINTS, replace=False)
+            q0, q1, q2 = pts_f[tri]
+            n_vec = np.cross(q1 - q0, q2 - q0)
+            norm = float(np.linalg.norm(n_vec))
+            if norm >= 1e-9:
+                valid_rows.append(n_vec / norm)
+                valid_p0.append(q0)
+        if not valid_rows:
+            raise ValueError(
+                "RANSAC 找不到任何平面：检查 plane_thresh_mm 是不是按米填的（应为毫米）"
+            )
+        normals = np.asarray(valid_rows, dtype=np.float64)
+        ds = -np.einsum("ij,ij->i", normals, np.asarray(valid_p0, dtype=np.float64))
+    else:
+        normals = normals[valid] / norms[valid, None]
+        ds = -np.einsum("ij,ij->i", normals, p0[valid])
+
     best_count = 0
-    best_inliers = None
     best_normal = None
     best_d = 0.0
+    chunk = max(1, 1_000_000 // max(1, n_pts))
+    for start in range(0, len(normals), chunk):
+        n_c = normals[start:start + chunk]
+        d_c = ds[start:start + chunk]
+        counts = np.count_nonzero(np.abs(pts_f @ n_c.T + d_c) < thresh_mm, axis=0)
+        local_idx = int(np.argmax(counts))
+        local_cnt = int(counts[local_idx])
+        if local_cnt > best_count:
+            best_count = local_cnt
+            best_normal = n_c[local_idx]
+            best_d = float(d_c[local_idx])
 
-    for _ in range(max(int(iters), 1)):
-        idx = rng.choice(n_pts, MIN_PLANE_POINTS, replace=False)
-        p0, p1, p2 = points[idx]
-        normal = np.cross(p1 - p0, p2 - p0)
-        norm = float(np.linalg.norm(normal))
-        if norm < 1e-9:
-            continue
-        normal = normal / norm
-        d = float(-normal @ p0)
-        inliers = np.abs(points @ normal + d) < thresh_mm
-        count = int(inliers.sum())
-        if count > best_count:
-            best_count, best_inliers, best_normal, best_d = count, inliers, normal, d
-
-    if best_inliers is None or best_count < MIN_PLANE_POINTS:
+    if best_normal is None or best_count < MIN_PLANE_POINTS:
         raise ValueError(
             "RANSAC 找不到任何平面：检查 plane_thresh_mm 是不是按米填的（应为毫米）"
         )
 
-    pts = points[best_inliers]
+    best_inliers = np.abs(pts_f @ best_normal + best_d) < thresh_mm
+    pts = pts_f[best_inliers]
     centroid = pts.mean(axis=0)
     _, _, vt = np.linalg.svd(pts - centroid, full_matrices=False)
     normal = vt[2].astype(np.float64)
     d = float(-normal @ centroid)
-    inliers = np.abs(points @ normal + d) < thresh_mm
+    inliers = np.abs(pts_f @ normal + d) < thresh_mm
     return normal, d, inliers
 
 
