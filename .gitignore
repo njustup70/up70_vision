@@ -2,8 +2,6 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
-models/*.onnx
-models/*.names.json
 output/
 build*/
 install*/
