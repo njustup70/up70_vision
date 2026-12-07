@@ -415,3 +415,17 @@ HTTP 形态已实现：`lab/serve_2d.py`（标准库 `http.server`，常驻检�
 - 字段只增不改。删字段、改含义、改坐标口径一律升 `api` 版本号，并按协作规范第 2 条先征得对方同意。
 - 换模型必须同时换 `.names.json`、更新响应里的 `model` 哈希，且类名顺序变化视为**改契约**。
 - 已知未实现项（本节登记，不当作已满足）：`Detection` 上没有帧号/时间戳、没有 `ambiguous` 标记、3.4 判定表未落地。补齐前按 F 节「类别终判归主逻辑」执行。
+
+---
+
+## 5. 俯视吸盘机械臂输出：`/rgbd_arm/targets`（精简版）
+
+- **话题与消息**：`/rgbd_arm/targets`（`vision_interfaces/msg/ArmTargets`），QoS：`RELIABLE` / `VOLATILE` / `KEEP_LAST(1)`。
+- **坐标系与单位**：`header.frame_id` 为 `camera_color_optical_frame`（**X 向右、Y 向下、Z 向前**），位置单位 **米（m）**，角度单位 **弧度（rad）**，绕光学 `+Z` 轴按右手定则（`atan2(dy, dx)`：0 指向 +X 右侧、+pi/2 指向 +Y 下方、-pi/2 指向 -Y 上方、±pi 指向 -X 左侧）。
+- **消息结构**：
+  - `ArmTargets`：`header`、`targets`（`ArmTarget[]`，按 `graspable=True` 优先、光学 `center.x` 从左到右排序）、`status_text`
+  - `ArmTarget`：
+    - `state` (`uint8`)：`0=STATE_UNKNOWN`、`1=STATE_TOP_RED`、`2=STATE_TOP_BLUE`、`3=STATE_TOP_SPLIT`、`4=STATE_BLOCK_RED`、`5=STATE_BLOCK_BLUE`
+    - `center` (`geometry_msgs/Point`)：顶面物理中心（吸盘吸附点）
+    - `yaw_rad` (`float32`)：`STATE_TOP_SPLIT` 时为 `[-pi, pi)`（蓝半区指向红半区，基于 3D 固定边长 L-Shape 对齐），其余纯色状态为 `[-pi/4, pi/4)`（正方形边线回正角）
+    - `graspable` (`bool`)：吸盘安全开关（倾角、中心接触支撑、正方形拟合残差、上方 55 mm 圆柱净空）
