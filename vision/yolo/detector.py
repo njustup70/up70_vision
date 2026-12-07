@@ -354,15 +354,17 @@ def decode_obb_predictions(raw: np.ndarray, conf_threshold: float, iou_threshold
             float(np.degrees(angles[i]))) for i in range(len(cx))]
     kept = cv2.dnn.NMSBoxesRotated(rot, [float(s) for s in scores],
                                    float(conf_threshold), float(iou_threshold))
-    kept = np.asarray(kept).reshape(-1)[:max(0, int(max_detections))]
+    kept = np.asarray(kept, dtype=np.int64).reshape(-1)[:max(0, int(max_detections))]
     width, height = image_size
     results: list[Detection] = []
     for idx in kept:
         pts = _obb_corners(cx[idx], cy[idx], bw[idx], bh[idx], angles[idx])
         pts[:, 0] = np.clip((pts[:, 0] - pad_x) / scale, 0, width)
         pts[:, 1] = np.clip((pts[:, 1] - pad_y) / scale, 0, height)
-        x1, y1 = float(pts[:, 0].min()), float(pts[:, 1].min())
-        x2, y2 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        x1 = max(0, int(np.floor(pts[:, 0].min())))
+        y1 = max(0, int(np.floor(pts[:, 1].min())))
+        x2 = min(width, int(np.ceil(pts[:, 0].max())))
+        y2 = min(height, int(np.ceil(pts[:, 1].max())))
         if x2 <= x1 or y2 <= y1:
             continue
         cls = int(class_ids[idx])

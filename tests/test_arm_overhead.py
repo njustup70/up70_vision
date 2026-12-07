@@ -1,5 +1,6 @@
 """D435i 俯视多帧融合、畸变对齐、塔顶上表面中心定位与地面摆放状况判别单测。"""
 
+import math
 from pathlib import Path
 import sys
 
@@ -22,6 +23,7 @@ from vision.depth.arm_overhead import (
     fold_square_yaw,
     measure_overhead_top,
     merge_burst_detections,
+    project_plane_square_px,
     propose_depth_candidates,
     resolve_directed_yaw,
     temporal_median_depth,
@@ -617,3 +619,62 @@ def test_region_grow_neighbor_fallback_and_suction_clearance():
     clr_blk = evaluate_suction_clearance(depth, intr, meas_crop, params=params)
     assert clr_blk['graspable'] is False
     assert clr_blk['clearance_obstacle_ratio'] > params.clearance_max_obstacle_ratio
+
+
+def test_obb_roi_polygon_burst_and_diagnostic_projections():
+    """验证 OBB 多边形 ROI 精确剔除角点干扰、整数边界不越界、burst 保留最佳旋转框与诊断反投影。"""
+    intr = Intrinsics(fx=500.0, fy=500.0, cx=320.0, cy=240.0, width=640, height=480)
+    params = OverheadParams(nominal_ground_z_mm=850.0, region_grow_pad_px=0)
+    depth = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+    color = np.full((intr.height, intr.width, 3), 80, dtype=np.uint8)
+
+    # 旋转 45° 的 200 mm 方块 + 靠近其轴对齐外接框角落的较高杂物柱
+    box = _draw_rotated_cube_scene(depth, color, intr, (0.0, 0.0), 200.0, 650.0, 45.0)
+    # 在轴对齐角区（OBB 外部）放置一个干扰高物块（z=480mm），验证 OBB roi_polygon 能过滤它
+    depth[box[1]:box[1] + 24, box[0]:box[0] + 24] = 480
+
+    # 构造紧贴 45° 方块的整数顶点 OBB 多边形（覆盖中心区域，避开左上角干扰物）
+    cx_px, cy_px = 320.0, 240.0
+    half_diag = 100.0 * intr.fx / 650.0 * math.sqrt(2.0) + 4.0
+    poly = [
+        [float(round(cx_px)), float(round(cy_px - half_diag))],
+        [float(round(cx_px + half_diag)), float(round(cy_px))],
+        [float(round(cx_px)), float(round(cy_px + half_diag))],
+        [float(round(cx_px - half_diag)), float(round(cy_px))],
+    ]
+    gp = estimate_ground_plane(depth, intr, [box], params=params)
+    meas_obb, mask_obb = measure_overhead_top(
+        depth, intr, box, ground_plane=gp, params=params, roi_polygon=poly,
+    )
+    assert meas_obb['status'] == 'ok'
+    assert meas_obb['center_mm'][2] == pytest.approx(650.0, abs=3.0)
+    assert meas_obb['obs_rect_px'] is not None and len(meas_obb['obs_rect_px']) == 4
+    assert meas_obb['fit_square_px'] is not None and len(meas_obb['fit_square_px']) == 4
+    assert np.count_nonzero(mask_obb) > params.min_top_points
+
+    proj = project_plane_square_px(
+        meas_obb['center_mm'], meas_obb['plane_axes'], meas_obb['yaw_rad'],
+        meas_obb['nominal_size_mm'] * params.inner_mask_scale, intr,
+    )
+    assert proj is not None and len(proj) == 4
+
+    # 拒框也应保留 diag_mask 与诊断字段，供 2x1 调试界面展示
+    depth_hole = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+    hole_box = _draw_rotated_cube_scene(depth_hole, None, intr, (0.0, 0.0), 200.0, 650.0, 0.0)
+    depth_hole[222:258, 302:338] = 0
+    gp_h = estimate_ground_plane(depth_hole, intr, [hole_box], params=params)
+    meas_rej, _ = measure_overhead_top(depth_hole, intr, hole_box, ground_plane=gp_h, params=params)
+    assert meas_rej['status'] == 'no_plane'
+    assert meas_rej['reason'] == 'insufficient_center_support'
+    assert meas_rej.get('diag_mask') is not None
+    assert meas_rej.get('fit_square_px') is not None
+
+    # burst 合并应保留分数更高帧的旋转框角点，而不是被 90° 对称帧混平均
+    poly_lo = [[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 50.0]]
+    poly_hi = [[12.0, 10.0], [52.0, 12.0], [50.0, 52.0], [10.0, 50.0]]
+    merged = merge_burst_detections([
+        [{'bbox_xyxy': [10, 10, 52, 52], 'class_id': 0, 'class_name': 'top', 'score': 0.72, 'obb_xyxyxyxy': poly_lo}],
+        [{'bbox_xyxy': [10, 10, 52, 52], 'class_id': 0, 'class_name': 'top', 'score': 0.91, 'obb_xyxyxyxy': poly_hi}],
+    ])
+    assert len(merged) == 1
+    assert merged[0]['obb_xyxyxyxy'] == poly_hi

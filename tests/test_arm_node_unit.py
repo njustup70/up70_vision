@@ -725,3 +725,153 @@ def test_rgbd_arm_node_suppresses_nested_boxes_and_keeps_same_side_targets(monke
         assert np.degrees(msg.targets[1].yaw_rad) == pytest.approx(-14.0, abs=3.0)
     finally:
         node.close()
+
+
+def test_obb_checked_detector_pipeline_and_2x1_renderer(monkeypatch, tmp_path):
+    """验证 OBB 检测器校验、2x1 诊断渲染（含旋转框与拟合框）及 G 键切换 show_fit。"""
+    if importlib.util.find_spec('rclpy') is not None:
+        pytest.skip('real rclpy installed; covered by ROS environment')
+    import cv2
+
+    _install_arm_ros_stubs(monkeypatch)
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / 'ros2_ws/src/vision_depth'))
+    importlib.invalidate_caches()
+
+    from vision.types import Detection
+    from vision.yolo import YoloObbDetector
+    pipe_mod = importlib.import_module('vision_depth.arm_pipeline')
+    arm_mod = importlib.import_module('vision_depth.rgbd_arm_node')
+
+    # 1. checked_detector 校验 model_type='obb'（含通道不匹配报错与真实权重支持）
+    with pytest.raises(ValueError, match='model_type'):
+        pipe_mod.checked_detector(
+            str(ROOT / 'configs/arm_vision.yaml'), 640, 0.5, 0.45, [], ['top'], 16, model_type='seg'
+        )
+
+    obb_weights = ROOT / 'knowledge/models/yolov8n_arm_top_obb.onnx'
+    if obb_weights.is_file() and tuple(int(p) for p in cv2.__version__.split('.')[:2]) >= (4, 8):
+        det_real, meta = pipe_mod.checked_detector(
+            str(obb_weights), 640, 0.55, 0.45, [], ['top'], 32, model_type='obb'
+        )
+        assert isinstance(det_real, YoloObbDetector)
+        assert meta['model_type'] == 'obb'
+        assert meta['output_shape'] == (1, 6, 8400)
+        with pytest.raises(ValueError, match='4\\+nc'):
+            pipe_mod.checked_detector(
+                str(obb_weights), 640, 0.55, 0.45, [], ['top'], 32, model_type='detect'
+            )
+
+    # 2. ArmPipeline + OBB 四角 + 2x1 渲染 + snapshot 序列化（不含 diag_mask/top_mask）
+    info, c_msg, d_msg, box_l, _ = _make_d435i_overhead_frame(30)
+    obb_pts = (
+        (float(box_l[0]), float(box_l[1])),
+        (float(box_l[2]), float(box_l[1])),
+        (float(box_l[2]), float(box_l[3])),
+        (float(box_l[0]), float(box_l[3])),
+    )
+    rej_box = (180, 40, 250, 110)
+    rej_obb = ((180.0, 40.0), (250.0, 40.0), (250.0, 110.0), (180.0, 110.0))
+
+    class StubObbDetector:
+        def detect(self, image):
+            return [
+                Detection(box_l, 'top', 0, 0.94, obb_xyxyxyxy=obb_pts),
+                Detection(rej_box, 'top', 0, 0.71, obb_xyxyxyxy=rej_obb),
+            ]
+
+    mapping, params, thresholds, color_cfg, layout_cfg = pipe_mod.load_arm_config(ROOT / 'configs/arm_vision.yaml')
+    pipeline = pipe_mod.ArmPipeline(
+        StubObbDetector(), params=params, thresholds=thresholds,
+        color_cfg=color_cfg, ground_state_mapping=mapping, layout_cfg=layout_cfg,
+    )
+    pair = NS(
+        color=NS(payload=c_msg, stamp_ns=30_000_000_000),
+        depth=NS(payload=d_msg, stamp_ns=30_000_000_000),
+        epoch=1,
+        received=30.0,
+    )
+    res = pipeline({'pairs': [pair], 'ci': pipe_mod.info_dict(info), 'di': pipe_mod.info_dict(info)})
+    assert len(res['objects']) == 2
+    ok_obj = res['objects'][0]
+    assert ok_obj['status'] == 'ok'
+    assert ok_obj['obb_xyxyxyxy'] is not None
+    assert ok_obj['inner_square_px'] is not None
+    assert ok_obj['fit_square_px'] is not None
+
+    rendered_on = pipe_mod.render_arm_result(res, {'color_fps': 30.0, 'depth_fps': 30.0}, show_fit=True)
+    rendered_off = pipe_mod.render_arm_result(res, {'color_fps': 30.0, 'depth_fps': 30.0}, show_fit=False)
+    assert rendered_on.shape == rendered_off.shape
+    assert rendered_on.shape[0] > 240 and rendered_on.shape[1] >= 864
+    assert not np.array_equal(rendered_on, rendered_off)
+
+    snap = pipe_mod.save_arm_snapshot(tmp_path / 'snaps', res, rendered_on, {'model': {'model_type': 'obb'}})
+    assert (snap / 'result.json').is_file()
+
+    # 3. RgbdArmNode 默认 model_type='obb' 且按键 G 切换 show_fit
+    captured_show_fit = []
+    orig_render = arm_mod.render_arm_result
+
+    def spy_render(*args, **kwargs):
+        captured_show_fit.append(kwargs.get('show_fit'))
+        return orig_render(*args, **kwargs)
+
+    monkeypatch.setattr(arm_mod, 'render_arm_result', spy_render)
+    seen_kwargs = []
+
+    def fake_checked(*args, **kwargs):
+        seen_kwargs.append(kwargs)
+        return StubObbDetector(), {'model_type': kwargs.get('model_type')}
+
+    monkeypatch.setattr(arm_mod, 'checked_detector', fake_checked)
+    orig_declare = sys.modules['rclpy.node'].Node.declare_parameter
+
+    def custom_declare(self, name, value):
+        if name == 'output_dir':
+            value = str(tmp_path / 'arm_obb_gui')
+        elif name == 'arm_config_file':
+            value = str(ROOT / 'configs/arm_vision.yaml')
+        elif name == 'burst_frames':
+            value = 1
+        orig_declare(self, name, value)
+
+    monkeypatch.setattr(sys.modules['rclpy.node'].Node, 'declare_parameter', custom_declare)
+    monkeypatch.setenv('DISPLAY', ':0')
+    monkeypatch.setattr(arm_mod.cv2, 'namedWindow', lambda *a, **kw: None)
+    monkeypatch.setattr(arm_mod.cv2, 'imshow', lambda *a, **kw: None)
+    monkeypatch.setattr(arm_mod.cv2, 'getWindowProperty', lambda *a, **kw: 1)
+    monkeypatch.setattr(arm_mod.cv2, 'destroyAllWindows', lambda: None)
+
+    node_holder = []
+    keys = iter([ord('c'), ord('m'), ord('g'), ord('q')])
+    fed = {'done': False}
+
+    def factory():
+        node = arm_mod.RgbdArmNode()
+        assert node.config['model_type'] == 'obb'
+        assert seen_kwargs[-1]['model_type'] == 'obb'
+        node.subs['/camera/color/camera_info'].cb(info)
+        node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info)
+        node.subs['/camera/color/image_raw'].cb(c_msg)
+        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d_msg)
+        node_holder.append(node)
+        return node
+
+    def fake_wait(_delay):
+        k = next(keys)
+        if k == ord('m') and not fed['done']:
+            node = node_holder[0]
+            _, cm, dm, _, _ = _make_d435i_overhead_frame(31)
+            node.subs['/camera/color/image_raw'].cb(cm)
+            node.subs['/camera/aligned_depth_to_color/image_raw'].cb(dm)
+            deadline = time.monotonic() + 2.0
+            while not node.pubs['/rgbd_arm/targets'].messages and time.monotonic() < deadline:
+                node.step()
+                time.sleep(0.01)
+            fed['done'] = True
+        return k
+
+    monkeypatch.setattr(arm_mod.cv2, 'waitKey', fake_wait)
+    rc = arm_mod.run_window(factory)
+    assert rc == 0
+    assert True in captured_show_fit and False in captured_show_fit

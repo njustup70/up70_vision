@@ -24,7 +24,8 @@ import pytest
 try:
     from vision.config.schema import ConfigError, from_dict
     from vision.cli.run import build_detector
-    from vision.yolo.detector import (YoloDetector, decode_predictions,
+    from vision.yolo.detector import (YoloDetector, YoloObbDetector,
+                                                 decode_obb_predictions, decode_predictions,
                                                  letterbox, nms, unletterbox)
     from vision.types import Detection
     from vision.yolo.draw import detection_label, box_color, draw_detections, COLOR_DRAW_BGR
@@ -32,7 +33,8 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from vision.config.schema import ConfigError, from_dict
     from vision.cli.run import build_detector
-    from vision.yolo.detector import (YoloDetector, decode_predictions,
+    from vision.yolo.detector import (YoloDetector, YoloObbDetector,
+                                                 decode_obb_predictions, decode_predictions,
                                                  letterbox, nms, unletterbox)
     from vision.types import Detection
     from vision.yolo.draw import detection_label, box_color, draw_detections, COLOR_DRAW_BGR
@@ -336,3 +338,74 @@ def test_config_rejects_unknown_device():
     with pytest.raises(ConfigError):
         from_dict({"detector": {"name": "yolo",
                                 "yolo": {"weights": "w.onnx", "device": "tpu"}}})
+
+
+# ---------------------------------------------------------------- OBB 检测器
+def test_decode_obb_predictions_maps_rotated_corners_and_nms():
+    raw = np.zeros((1, 6, 100), dtype=np.float32)
+    # 旋转 30° 框 + 重叠低分重复框 + 独立框
+    raw[0, :4, 0] = [320.0, 320.0, 120.0, 80.0]
+    raw[0, 4, 0] = 0.92
+    raw[0, 5, 0] = np.pi / 6.0
+
+    raw[0, :4, 1] = [322.0, 321.0, 118.0, 82.0]
+    raw[0, 4, 1] = 0.61
+    raw[0, 5, 1] = np.pi / 6.0
+
+    raw[0, :4, 2] = [140.0, 220.0, 60.0, 60.0]
+    raw[0, 4, 2] = 0.85
+    raw[0, 5, 2] = -np.pi / 4.0
+
+    dets = decode_obb_predictions(
+        raw, conf_threshold=0.5, iou_threshold=0.45,
+        scale=0.5, pad_x=0.0, pad_y=64.0, image_size=(1280, 1024),
+        names={0: "top"},
+    )
+    assert len(dets) == 2
+    assert dets[0].class_name == "top"
+    assert dets[0].obb_xyxyxyxy is not None and len(dets[0].obb_xyxyxyxy) == 4
+    assert all(isinstance(v, int) for v in dets[0].bbox_xyxy)
+    pts = np.asarray(dets[0].obb_xyxyxyxy, dtype=np.float64)
+    assert np.mean(pts[:, 0]) == pytest.approx(640.0, abs=1.0)
+    assert np.mean(pts[:, 1]) == pytest.approx((320.0 - 64.0) / 0.5, abs=1.0)
+    assert dets[0].bbox_xyxy[0] <= pts[:, 0].min()
+    assert dets[0].bbox_xyxy[2] >= pts[:, 0].max()
+
+
+def test_yolo_obb_detector_with_fake_net_and_empty_output():
+    image = np.zeros((1024, 1280, 3), dtype=np.uint8)
+    _, scale, pad_x, pad_y = letterbox(image, 640)
+    raw = np.zeros((1, 6, 100), dtype=np.float32)
+    raw[0, :4, 0] = [640.0 * scale + pad_x, 512.0 * scale + pad_y, 200.0 * scale, 100.0 * scale]
+    raw[0, 4, 0] = 0.90
+    raw[0, 5, 0] = np.radians(20.0)
+
+    det = YoloObbDetector(weights="dummy_obb.onnx", conf=0.5, class_names=["top"])
+    det._net = _FakeNet(raw)
+    got = det.detect(image)
+    assert len(got) == 1
+    assert got[0].class_name == "top"
+    assert got[0].obb_xyxyxyxy is not None
+    pts = np.asarray(got[0].obb_xyxyxyxy, dtype=np.float64)
+    assert np.mean(pts[:, 0]) == pytest.approx(640.0, abs=1.5)
+    assert np.mean(pts[:, 1]) == pytest.approx(512.0, abs=1.5)
+
+    det._net = _FakeNet(np.zeros((1, 6, 100), dtype=np.float32))
+    assert det.detect(image) == []
+
+
+def test_real_arm_top_obb_onnx_loads_and_matches_contract():
+    import cv2
+
+    weights = Path(__file__).resolve().parents[1] / "knowledge/models/yolov8n_arm_top_obb.onnx"
+    if not weights.is_file():
+        pytest.skip("yolov8n_arm_top_obb.onnx not present locally")
+    major_minor = tuple(int(p) for p in cv2.__version__.split(".")[:2])
+    if major_minor < (4, 8):
+        pytest.skip(f"cv2 {cv2.__version__} too old for YOLOv8 OBB ONNX")
+
+    det = YoloObbDetector(weights=str(weights), imgsz=640, conf=0.55)
+    out = det.detect(np.zeros((480, 848, 3), dtype=np.uint8))
+    assert out == []
+    assert det._names == {0: "top"}
+    assert tuple(det._net.forward().shape) == (1, 6, 8400)
