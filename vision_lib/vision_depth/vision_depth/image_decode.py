@@ -14,7 +14,11 @@ def image_array(msg, depth=False):
     bpp = 2 if depth else 3
     if h <= 0 or w <= 0 or step < w*bpp or len(msg.data) < h*step:
         raise ValueError('invalid image dimensions, step, or data length')
-    rows = np.frombuffer(bytes(msg.data), np.uint8, count=h*step).reshape(h, step)
+    try:
+        buf = np.frombuffer(msg.data, np.uint8, count=h*step)
+    except TypeError:
+        buf = np.frombuffer(bytes(msg.data), np.uint8, count=h*step)
+    rows = buf.reshape(h, step)
     raw = np.ascontiguousarray(rows[:, :w*bpp])
     if depth:
         return raw.view('>u2' if msg.is_bigendian else '<u2').reshape(h, w).astype(np.uint16)

@@ -722,29 +722,35 @@ def fit_fixed_square_2d(
     }
 
 
-def _border_dead_mask(depth_mm: np.ndarray, valid_mask: np.ndarray | None) -> np.ndarray:
-    """标记图像边界以及从边缘连通进来的无效深度黑带（如双目左缘盲区）。"""
+def _border_dead_splits(
+    depth_mm: np.ndarray, valid_mask: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """区分物理图像边界/校正无效区与贴边直连零深度盲区，避免远景黑洞顺物体阴影反噬中心。"""
     h, w = depth_mm.shape
-    zero_u8 = (depth_mm == 0).astype(np.uint8)
-    n_labels, labels = cv2.connectedComponents(zero_u8, connectivity=4)
-    dead = np.zeros((h, w), dtype=bool)
-    if n_labels > 1:
-        edge_labels = (
-            set(np.unique(labels[0, :]))
-            | set(np.unique(labels[h - 1, :]))
-            | set(np.unique(labels[:, 0]))
-            | set(np.unique(labels[:, w - 1]))
-        )
-        edge_labels.discard(0)
-        if edge_labels:
-            dead |= np.isin(labels, list(edge_labels))
+    frame_dead = np.zeros((h, w), dtype=bool)
     if valid_mask is not None:
-        dead |= ~np.asarray(valid_mask, dtype=bool)
-    dead[0, :] = True
-    dead[h - 1, :] = True
-    dead[:, 0] = True
-    dead[:, w - 1] = True
-    return dead
+        frame_dead |= ~np.asarray(valid_mask, dtype=bool)
+    frame_dead[0, :] = True
+    frame_dead[h - 1, :] = True
+    frame_dead[:, 0] = True
+    frame_dead[:, w - 1] = True
+
+    zero = depth_mm == 0
+    band_x = max(1, min(w // 4, max(16, int(round(0.16 * w)))))
+    band_y = max(1, min(h // 4, max(16, int(round(0.16 * h)))))
+    band_dead = np.zeros((h, w), dtype=bool)
+    # 只沿四边垂直向内推进到首个有效深度，阻断斜向阴影桥与远景空洞跨图传染。
+    band_dead[:, :band_x] |= np.cumprod(zero[:, :band_x], axis=1).astype(bool)
+    band_dead[:, w - band_x:] |= np.cumprod(zero[:, w - band_x:][:, ::-1], axis=1)[:, ::-1].astype(bool)
+    band_dead[:band_y, :] |= np.cumprod(zero[:band_y, :], axis=0).astype(bool)
+    band_dead[h - band_y:, :] |= np.cumprod(zero[h - band_y:, :][::-1, :], axis=0)[::-1, :].astype(bool)
+    return frame_dead, band_dead
+
+
+def _border_dead_mask(depth_mm: np.ndarray, valid_mask: np.ndarray | None) -> np.ndarray:
+    """标记图像边界、校正无效区以及贴边直连零深度盲区（如双目左缘盲区）。"""
+    frame_dead, band_dead = _border_dead_splits(depth_mm, valid_mask)
+    return frame_dead | band_dead
 
 
 def _project_disc_to_plane(
@@ -906,6 +912,7 @@ def _evaluate_plane_candidate(
     dead_touch_roi: np.ndarray,
     params: OverheadParams,
     depth_mm: np.ndarray | None = None,
+    frame_touch_roi: np.ndarray | None = None,
 ) -> tuple[dict, np.ndarray | None]:
     """对单张剥离平面执行腐蚀净化、SVD 精化、固定正方形 L-Shape 拟合与门控。"""
     x1, y1, x2, y2 = box_roi
@@ -1011,8 +1018,26 @@ def _evaluate_plane_candidate(
             "diag_mask": diag_mask,
         }, None
 
+    erode_mm = float(params.erode_px) * step_mm
+    est_side_mm = 0.5 * (long_mm + short_mm) + 2.0 * erode_mm
+    nominal_size_mm = (
+        float(params.block_nominal_mm)
+        if est_side_mm > params.size_split_mm
+        else float(params.top_nominal_mm)
+    )
+
     touch_px = int(np.count_nonzero((raw_local > 0) & (dead_touch_roi > 0)))
-    if touch_px >= 6:
+    frame_touch_px = (
+        int(np.count_nonzero((raw_local > 0) & (frame_touch_roi > 0)))
+        if frame_touch_roi is not None
+        else touch_px
+    )
+    # 仅贴近盲区/远景零深度带但本身双边尺寸与填充率均完整时，不误判为边界截断。
+    is_full_intact = (
+        (short_mm + 2.0 * erode_mm) >= 0.90 * nominal_size_mm
+        and fill_ratio >= 0.78
+    )
+    if frame_touch_px >= 6 or (touch_px >= 6 and not is_full_intact):
         return {
             "status": "rejected",
             "reason": "clipped_by_border",
@@ -1024,14 +1049,6 @@ def _evaluate_plane_candidate(
             "obs_rect_px": obs_rect_px,
             "diag_mask": diag_mask,
         }, None
-
-    erode_mm = float(params.erode_px) * step_mm
-    est_side_mm = 0.5 * (long_mm + short_mm) + 2.0 * erode_mm
-    nominal_size_mm = (
-        float(params.block_nominal_mm)
-        if est_side_mm > params.size_split_mm
-        else float(params.top_nominal_mm)
-    )
     yaw_rad = fold_square_yaw(math.radians(float(angle_deg)))
     edge_rms_mm = 0.0
     if params.use_fixed_square_fit:
@@ -1134,6 +1151,31 @@ def _evaluate_plane_candidate(
     }, out_mask
 
 
+def _backproject_roi(
+    depth_mm: np.ndarray,
+    intrinsics: Intrinsics,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    roi_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """仅对 [y1:y2, x1:x2] 局部 ROI 有效深度像素做反投影，避免整图拷贝与扫描。"""
+    sub_depth = depth_mm[y1:y2, x1:x2]
+    valid = sub_depth > 0
+    if roi_mask is not None:
+        valid &= roi_mask
+    lv, lu = np.nonzero(valid)
+    if len(lv) == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 2), dtype=np.int64)
+    u = lu + x1
+    v = lv + y1
+    z = sub_depth[lv, lu].astype(np.float32)
+    x = (u.astype(np.float32) - intrinsics.cx) * z / intrinsics.fx
+    y = (v.astype(np.float32) - intrinsics.cy) * z / intrinsics.fy
+    return np.stack([x, y, z], axis=1), np.stack([u, v], axis=1)
+
+
 def _grow_coplanar_region(
     depth_mm: np.ndarray,
     intrinsics: Intrinsics,
@@ -1154,14 +1196,8 @@ def _grow_coplanar_region(
     gx1, gy1 = max(0, x1 - pad), max(0, y1 - pad)
     gx2, gy2 = min(w, x2 + pad), min(h, y2 + pad)
 
-    roi_valid = np.zeros((h, w), dtype=bool)
-    roi_valid[gy1:gy2, gx1:gx2] = True
-    roi_valid &= (depth_mm > 0)
-    if valid_mask is not None:
-        roi_valid &= np.asarray(valid_mask, dtype=bool)
-
-    clean = np.where(roi_valid, depth_mm, 0).astype(np.uint16)
-    pts_pad, uv_pad = backproject(clean, intrinsics)
+    roi_mask = None if valid_mask is None else np.asarray(valid_mask[gy1:gy2, gx1:gx2], dtype=bool)
+    pts_pad, uv_pad = _backproject_roi(depth_mm, intrinsics, gx1, gy1, gx2, gy2, roi_mask=roi_mask)
     if len(pts_pad) < params.min_top_points:
         return None
 
@@ -1350,36 +1386,43 @@ def measure_overhead_top(
     h, w = depth_mm.shape
     x1, y1, x2, y2 = (int(round(float(v))) for v in box)
     empty_mask = np.zeros((h, w), dtype=np.uint8)
-    roi_valid = np.zeros((h, w), dtype=bool)
+    roi_mask = None
     poly_pts = None
     if roi_polygon is not None:
         arr = np.asarray(roi_polygon, dtype=np.float64).reshape(-1, 2)
         if arr.shape[0] >= 3 and np.all(np.isfinite(arr)):
             poly_pts = arr
     if poly_pts is not None:
-        poly_mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.fillPoly(poly_mask, [np.round(poly_pts).astype(np.int32)], 255)
-        ys_p, xs_p = np.nonzero(poly_mask)
+        pts_i = np.round(poly_pts).astype(np.int32)
+        rx1 = max(0, int(pts_i[:, 0].min()))
+        ry1 = max(0, int(pts_i[:, 1].min()))
+        rx2 = min(w, int(pts_i[:, 0].max()) + 1)
+        ry2 = min(h, int(pts_i[:, 1].max()) + 1)
+        if rx2 <= rx1 or ry2 <= ry1:
+            return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
+        poly_roi = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+        cv2.fillPoly(poly_roi, [pts_i - np.array([rx1, ry1], dtype=np.int32)], 255)
+        ys_p, xs_p = np.nonzero(poly_roi)
         if len(xs_p) == 0:
             return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
         # 用光栅化后的实际像素半开包围盒，防止边界点 u==x2 或 v==y2 越界
-        x1, y1 = int(xs_p.min()), int(ys_p.min())
-        x2, y2 = int(xs_p.max()) + 1, int(ys_p.max()) + 1
-        roi_valid |= poly_mask > 0
+        x1, y1 = rx1 + int(xs_p.min()), ry1 + int(ys_p.min())
+        x2, y2 = rx1 + int(xs_p.max()) + 1, ry1 + int(ys_p.max()) + 1
+        roi_mask = poly_roi[y1 - ry1:y2 - ry1, x1 - rx1:x2 - rx1] > 0
     else:
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(w, x2), min(h, y2)
         if x2 <= x1 or y2 <= y1:
             return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
-        roi_valid[y1:y2, x1:x2] = True
-    roi_valid &= (depth_mm > 0)
-    if valid_mask is not None:
-        roi_valid &= np.asarray(valid_mask, dtype=bool)
-    if seed_mask is not None:
-        roi_valid &= (np.asarray(seed_mask) > 0)
 
-    clean = np.where(roi_valid, depth_mm, 0).astype(np.uint16)
-    points, uv = backproject(clean, intrinsics)
+    if valid_mask is not None:
+        vm_roi = np.asarray(valid_mask[y1:y2, x1:x2], dtype=bool)
+        roi_mask = vm_roi if roi_mask is None else (roi_mask & vm_roi)
+    if seed_mask is not None:
+        sm_roi = np.asarray(seed_mask[y1:y2, x1:x2]) > 0
+        roi_mask = sm_roi if roi_mask is None else (roi_mask & sm_roi)
+
+    points, uv = _backproject_roi(depth_mm, intrinsics, x1, y1, x2, y2, roi_mask=roi_mask)
     if len(points) < params.min_top_points:
         return {"status": "no_plane", "reason": "insufficient_points", "valid_points": int(len(points))}, empty_mask
 
@@ -1399,8 +1442,11 @@ def measure_overhead_top(
         ref_up = _nominal_ground_unit(params)
         z_box_top = float(np.percentile(obj_pts[:, 2], 5))
 
-    dead = _border_dead_mask(depth_mm, valid_mask)
-    dead_touch_full = cv2.dilate(dead.astype(np.uint8) * 255, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    frame_dead, band_dead = _border_dead_splits(depth_mm, valid_mask)
+    dilate_k = np.ones((3, 3), dtype=np.uint8)
+    frame_touch_full = cv2.dilate(frame_dead.astype(np.uint8) * 255, dilate_k, iterations=1)
+    dead_touch_full = cv2.dilate((frame_dead | band_dead).astype(np.uint8) * 255, dilate_k, iterations=1)
+    frame_touch_roi = frame_touch_full[y1:y2, x1:x2]
     dead_touch_roi = dead_touch_full[y1:y2, x1:x2]
 
     roi_h, roi_w = y2 - y1, x2 - x1
@@ -1485,9 +1531,11 @@ def measure_overhead_top(
                 if grown is not None:
                     g_pts, g_uv, g_roi = grown
                     g_dead = dead_touch_full[g_roi[1]:g_roi[3], g_roi[0]:g_roi[2]]
+                    g_frame = frame_touch_full[g_roi[1]:g_roi[3], g_roi[0]:g_roi[2]]
                     g_cand, g_mask = _evaluate_plane_candidate(
                         g_pts, g_uv, g_roi, (h, w),
-                        intrinsics, ref_up, ground_plane, g_dead, params, depth_mm=depth_mm,
+                        intrinsics, ref_up, ground_plane, g_dead, params,
+                        depth_mm=depth_mm, frame_touch_roi=g_frame,
                     )
                     # 若共面生长粘连到紧贴邻块（触发超宽/高残差），回退到原始框内点云
                     if g_cand["status"] == "ok" and g_mask is not None:
@@ -1496,7 +1544,8 @@ def measure_overhead_top(
             if cand is None:
                 cand, mask = _evaluate_plane_candidate(
                     pts_raw, uv_raw, (x1, y1, x2, y2), (h, w),
-                    intrinsics, ref_up, ground_plane, dead_touch_roi, params, depth_mm=depth_mm,
+                    intrinsics, ref_up, ground_plane, dead_touch_roi, params,
+                    depth_mm=depth_mm, frame_touch_roi=frame_touch_roi,
                 )
 
             if cand["status"] == "ok" and mask is not None:

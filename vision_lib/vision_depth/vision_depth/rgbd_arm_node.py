@@ -376,6 +376,10 @@ def run_window(node_factory, args=None) -> int:
     overlay = True
     depth_visible = True
     show_fit = True
+    shown = None
+    last_result_ref = None
+    last_render_state = None
+    last_render_at = 0.0
 
     try:
         node = node_factory()
@@ -414,20 +418,35 @@ def run_window(node_factory, args=None) -> int:
             now = time.monotonic()
 
             if not headless:
-                if result is None:
-                    shown = np.zeros((480, 960, 3), np.uint8)
-                    cv2.putText(shown, problem[:100], (20, 60),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2)
-                    cv2.putText(shown, 'Space/C: capture once | P: continuous | D: depth | M: mask | G: fit | Q/Esc: quit',
-                                (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
-                else:
-                    shown = render_arm_result(
-                        result, node.stats(now), overlay=overlay,
-                        depth_visible=depth_visible, continuous=node.continuous,
-                        capturing=capturing, show_fit=show_fit,
-                    )
-                cv2.imshow('Gemini 336L Arm Vision', shown)
-                key = cv2.waitKey(5) & 255
+                render_state = (
+                    overlay, depth_visible, show_fit,
+                    node.continuous, capturing, None if result is not None else problem,
+                )
+                # 仅在帧更新、状态/显示开关变化或低频 FPS 栏刷新时重绘，避免空转重绘抢占 GIL。
+                need_redraw = (
+                    shown is None
+                    or result is not last_result_ref
+                    or render_state != last_render_state
+                    or (now - last_render_at) >= 0.25
+                )
+                if need_redraw:
+                    if result is None:
+                        shown = np.zeros((480, 960, 3), np.uint8)
+                        cv2.putText(shown, problem[:100], (20, 60),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2)
+                        cv2.putText(shown, 'Space/C: capture once | P: continuous | D: depth | M: mask | G: fit | Q/Esc: quit',
+                                    (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
+                    else:
+                        shown = render_arm_result(
+                            result, node.stats(now), overlay=overlay,
+                            depth_visible=depth_visible, continuous=node.continuous,
+                            capturing=capturing, show_fit=show_fit,
+                        )
+                    cv2.imshow('Gemini 336L Arm Vision', shown)
+                    last_result_ref = result
+                    last_render_state = render_state
+                    last_render_at = now
+                key = cv2.waitKey(10) & 255
                 if cv2.getWindowProperty('Gemini 336L Arm Vision', cv2.WND_PROP_VISIBLE) < 1:
                     break
                 if key in (ord('q'), 27):
