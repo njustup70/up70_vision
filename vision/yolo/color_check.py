@@ -367,8 +367,15 @@ def judge_overhead_layout(hsv: np.ndarray,
     blue_rows, blue_cols = np.nonzero(blue_mask)
     r_row, r_col = float(np.median(red_rows)), float(np.median(red_cols))
     b_row, b_col = float(np.median(blue_rows)), float(np.median(blue_cols))
-    d_col = abs(r_col - b_col) / float(max(1, x2 - x1))
-    d_row = abs(r_row - b_row) / float(max(1, y2 - y1))
+    if mask is not None:
+        v_rows, v_cols = np.nonzero(valid)
+        span_col = max(1, int(v_cols.max()) - int(v_cols.min()) + 1)
+        span_row = max(1, int(v_rows.max()) - int(v_rows.min()) + 1)
+    else:
+        span_col = max(1, x2 - x1)
+        span_row = max(1, y2 - y1)
+    d_col = abs(r_col - b_col) / float(span_col)
+    d_row = abs(r_row - b_row) / float(span_row)
     angle_deg = math.degrees(math.atan2(r_row - b_row, r_col - b_col))
 
     if max(d_col, d_row) < float(axis_min_sep):

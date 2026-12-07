@@ -14,11 +14,18 @@ sys.path.insert(0, str(ROOT / 'ros2_ws/src/vision_depth'))
 from vision.depth import Intrinsics
 from vision.depth.arm_overhead import (
     OverheadParams,
+    build_inner_square_mask,
     classify_overhead_scene,
     estimate_ground_plane,
+    evaluate_suction_clearance,
+    fit_fixed_square_2d,
+    fold_square_yaw,
     measure_overhead_top,
     merge_burst_detections,
+    propose_depth_candidates,
+    resolve_directed_yaw,
     temporal_median_depth,
+    wrap_angle_pi,
 )
 from vision.depth.rgbd import RgbdRectifier
 from vision.yolo.color_check import judge_overhead_layout, parse_thresholds
@@ -455,3 +462,156 @@ def test_load_arm_config_and_pipeline_role_writeback():
     assert res['objects'][0]['assigned_slot'] == 'right_top'
     canvas = render_arm_result(res, {'color_fps': 30.0, 'depth_fps': 30.0})
     assert canvas.shape[0] >= h
+
+
+def _draw_rotated_cube_scene(depth_mm, color_bgr, intr: Intrinsics, center_xy_mm,
+                             size_mm, top_z_mm, yaw_deg: float, split_color: bool = False):
+    """按物理尺寸与真实偏航角绘制旋转顶面深度与可选红蓝对半彩图（yaw=0 时红在 +u、蓝在 -u）。"""
+    cx, cy = float(center_xy_mm[0]), float(center_xy_mm[1])
+    half = 0.5 * float(size_mm)
+    rad = np.radians(float(yaw_deg))
+    c, s = float(np.cos(rad)), float(np.sin(rad))
+
+    def _to_px(local_pts):
+        rx = cx + local_pts[:, 0] * c - local_pts[:, 1] * s
+        ry = cy + local_pts[:, 0] * s + local_pts[:, 1] * c
+        u = np.round(intr.fx * rx / top_z_mm + intr.cx).astype(np.int32)
+        v = np.round(intr.fy * ry / top_z_mm + intr.cy).astype(np.int32)
+        return np.column_stack((u, v)).reshape((-1, 1, 2))
+
+    full_poly = _to_px(np.array([[-half, -half], [half, -half], [half, half], [-half, half]], dtype=np.float64))
+    mask = np.zeros((intr.height, intr.width), dtype=np.uint8)
+    cv2.fillPoly(mask, [full_poly], 255)
+    depth_mm[mask > 0] = int(round(top_z_mm))
+
+    if color_bgr is not None:
+        if split_color:
+            blue_poly = _to_px(np.array([[-half, -half], [0.0, -half], [0.0, half], [-half, half]], dtype=np.float64))
+            red_poly = _to_px(np.array([[0.0, -half], [half, -half], [half, half], [0.0, half]], dtype=np.float64))
+            cv2.fillPoly(color_bgr, [blue_poly], (220, 0, 0))
+            cv2.fillPoly(color_bgr, [red_poly], (0, 0, 220))
+        else:
+            cv2.fillPoly(color_bgr, [full_poly], (0, 0, 220))
+
+    ys, xs = np.nonzero(mask > 0)
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+
+def test_fixed_square_fit_yaw_precision_and_occlusion_recovery():
+    """验证 3D 固定正方形 L-Shape 偏航角、单边遮挡中心恢复、异形杂物拒绝及内缩掩码。"""
+    assert fold_square_yaw(np.radians(45.0)) == pytest.approx(-np.pi / 4.0, abs=1e-6)
+    assert fold_square_yaw(np.radians(60.0)) == pytest.approx(np.radians(-30.0), abs=1e-6)
+    assert fold_square_yaw(np.radians(-70.0)) == pytest.approx(np.radians(20.0), abs=1e-6)
+    assert wrap_angle_pi(np.radians(180.0)) == pytest.approx(-np.pi, abs=1e-6)
+    # 色偏 22° 时仍应精准吸附到几何边角 +15°
+    assert np.degrees(resolve_directed_yaw(np.radians(15.0), 37.0)) == pytest.approx(15.0, abs=1e-6)
+    assert np.degrees(resolve_directed_yaw(np.radians(-15.0), -110.0)) == pytest.approx(-105.0, abs=1e-6)
+
+    intr = Intrinsics(fx=500.0, fy=500.0, cx=320.0, cy=240.0, width=640, height=480)
+    rng = np.random.default_rng(7)
+    params = OverheadParams(nominal_ground_z_mm=650.0)
+
+    for yaw_deg in (0.0, 20.0, 45.0, -30.0):
+        depth = np.full((intr.height, intr.width), 650, dtype=np.uint16)
+        box = _draw_rotated_cube_scene(depth, None, intr, (85.0, -40.0), 200.0, 450.0, yaw_deg)
+        noise = rng.integers(-2, 3, size=depth.shape)
+        depth = np.clip(depth.astype(np.int32) + noise, 1, 65534).astype(np.uint16)
+        loose = (max(0, box[0] - 8), max(0, box[1] - 8), min(intr.width, box[2] + 8), min(intr.height, box[3] + 8))
+
+        gp = estimate_ground_plane(depth, intr, [loose], params=params)
+        meas, mask = measure_overhead_top(depth, intr, loose, ground_plane=gp, params=params)
+        assert meas['status'] == 'ok'
+        assert meas['nominal_size_mm'] == pytest.approx(200.0)
+        assert -np.pi / 4.0 <= meas['yaw_rad'] < np.pi / 4.0
+        err_xy = float(np.hypot(meas['center_mm'][0] - 85.0, meas['center_mm'][1] - (-40.0)))
+        assert err_xy <= 3.0, f'yaw={yaw_deg}: err_xy={err_xy:.2f} mm'
+        expected = fold_square_yaw(np.radians(yaw_deg))
+        assert np.degrees(abs(fold_square_yaw(meas['yaw_rad'] - expected))) <= 2.0
+
+        inner = build_inner_square_mask(
+            mask, intr, meas['center_mm'], meas['normal'],
+            meas['plane_axes'], meas['yaw_rad'], meas['nominal_size_mm'], inner_scale=0.70,
+        )
+        assert 0.35 <= np.count_nonzero(inner) / float(np.count_nonzero(mask)) <= 0.65
+
+    # 单边 20 mm 深度遮挡：固定边长锚定对侧完整边，中心误差 <= 3 mm
+    depth_occ = np.full((intr.height, intr.width), 650, dtype=np.uint16)
+    box_occ = _draw_rotated_cube_scene(depth_occ, None, intr, (0.0, 0.0), 200.0, 450.0, 0.0)
+    cut_px = int(round(20.0 * intr.fx / 450.0))
+    depth_occ[box_occ[1]:box_occ[3], box_occ[2] - cut_px:box_occ[2] + 4] = 0
+    gp_occ = estimate_ground_plane(depth_occ, intr, [box_occ], params=params)
+    meas_occ, _ = measure_overhead_top(depth_occ, intr, box_occ, ground_plane=gp_occ, params=params)
+    assert meas_occ['status'] == 'ok'
+    assert float(np.hypot(meas_occ['center_mm'][0], meas_occ['center_mm'][1])) <= 3.0
+
+    # 270 mm 非标杂物应触发 high_square_fit_residual
+    depth_bad = np.full((intr.height, intr.width), 800, dtype=np.uint16)
+    box_bad = _draw_rotated_cube_scene(depth_bad, None, intr, (0.0, 0.0), 270.0, 450.0, 0.0)
+    gp_bad = estimate_ground_plane(depth_bad, intr, [box_bad], params=OverheadParams(nominal_ground_z_mm=800.0))
+    meas_bad, _ = measure_overhead_top(depth_bad, intr, box_bad, ground_plane=gp_bad, params=OverheadParams())
+    assert meas_bad['status'] == 'no_plane'
+    assert meas_bad['reason'] == 'high_square_fit_residual'
+
+
+def test_split_top_360_directed_yaw_across_all_quadrants():
+    """验证 200 mm 半红半蓝塔顶在任意角度（含 45° 对角线与 180°）均可还原 [-pi, pi) 有向角。"""
+    thresholds = parse_thresholds({
+        'red': [[0, 120, 70, 10, 255, 255], [170, 120, 70, 179, 255, 255]],
+        'blue': [[105, 65, 40, 135, 255, 255]],
+    })
+    intr = Intrinsics(fx=500.0, fy=500.0, cx=320.0, cy=240.0, width=640, height=480)
+    params = OverheadParams(nominal_ground_z_mm=650.0)
+
+    for true_yaw_deg in (0.0, 45.0, 115.0, -75.0, -135.0, 180.0):
+        depth = np.full((intr.height, intr.width), 650, dtype=np.uint16)
+        color = np.full((intr.height, intr.width, 3), 80, dtype=np.uint8)
+        box = _draw_rotated_cube_scene(depth, color, intr, (15.0, -10.0), 200.0, 450.0, true_yaw_deg, split_color=True)
+        loose = (max(0, box[0] - 12), max(0, box[1] - 12), min(intr.width, box[2] + 12), min(intr.height, box[3] + 12))
+
+        gp = estimate_ground_plane(depth, intr, [loose], params=params)
+        meas, mask = measure_overhead_top(depth, intr, loose, ground_plane=gp, params=params)
+        assert meas['status'] == 'ok', f'yaw={true_yaw_deg}: {meas}'
+        inner = build_inner_square_mask(
+            mask, intr, meas['center_mm'], meas['normal'],
+            meas['plane_axes'], meas['yaw_rad'], meas['nominal_size_mm'], inner_scale=0.70,
+        )
+        hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)
+        verdict = judge_overhead_layout(hsv, loose, thresholds, mask=inner)
+        assert verdict.layout.startswith('split_'), f'yaw={true_yaw_deg}: {verdict}'
+        directed = resolve_directed_yaw(meas['yaw_rad'], verdict.angle_deg)
+        err_deg = abs(np.degrees(wrap_angle_pi(directed - np.radians(true_yaw_deg))))
+        assert err_deg <= 2.0, f'yaw={true_yaw_deg}: got {np.degrees(directed):.2f} deg'
+
+
+def test_region_grow_neighbor_fallback_and_suction_clearance():
+    """验证裁剪框外生长、0mm 紧贴邻块回退防粘连，以及吸盘上方 55mm 净空遮挡判定。"""
+    intr = Intrinsics(fx=500.0, fy=500.0, cx=320.0, cy=240.0, width=640, height=480)
+    params = OverheadParams(nominal_ground_z_mm=850.0, region_grow_pad_px=120)
+
+    # 1. 裁剪 35% YOLO 框应通过共面生长完整恢复中心与朝向
+    depth = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+    full_box = _draw_rotated_cube_scene(depth, None, intr, (0.0, 0.0), 200.0, 650.0, 12.0)
+    cropped = (full_box[0], full_box[1], full_box[0] + int(round(0.65 * (full_box[2] - full_box[0]))), full_box[3])
+    gp = estimate_ground_plane(depth, intr, [cropped], params=params)
+    meas_crop, _ = measure_overhead_top(depth, intr, cropped, ground_plane=gp, params=params)
+    assert meas_crop['status'] == 'ok'
+    assert float(np.hypot(meas_crop['center_mm'][0], meas_crop['center_mm'][1])) <= 3.0
+
+    # 2. 两块同高 200 mm 块 0mm 紧贴时，框住左块不应因外扩粘连而误拒绝
+    depth_touch = np.full((intr.height, intr.width), 850, dtype=np.uint16)
+    b1 = _draw_rotated_cube_scene(depth_touch, None, intr, (-100.0, 0.0), 200.0, 650.0, 0.0)
+    _draw_rotated_cube_scene(depth_touch, None, intr, (100.0, 0.0), 200.0, 650.0, 0.0)
+    gp_t = estimate_ground_plane(depth_touch, intr, (), params=params)
+    meas_t, _ = measure_overhead_top(depth_touch, intr, b1, ground_plane=gp_t, params=params)
+    assert meas_t['status'] == 'ok'
+    assert float(np.hypot(meas_t['center_mm'][0] - (-100.0), meas_t['center_mm'][1])) <= 3.0
+
+    # 3. 吸盘正上方净空检测：空旷时 graspable=True，中心 55mm 内有高出遮挡物时 graspable=False
+    clr_free = evaluate_suction_clearance(depth, intr, meas_crop, params=params)
+    assert clr_free['graspable'] is True
+    cx_px = (full_box[0] + full_box[2]) // 2
+    cy_px = (full_box[1] + full_box[3]) // 2
+    depth[cy_px - 22:cy_px - 4, cx_px - 18:cx_px + 18] = 520  # 高出顶面 130 mm
+    clr_blk = evaluate_suction_clearance(depth, intr, meas_crop, params=params)
+    assert clr_blk['graspable'] is False
+    assert clr_blk['clearance_obstacle_ratio'] > params.clearance_max_obstacle_ratio
