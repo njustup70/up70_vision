@@ -60,17 +60,17 @@ arm_demo/
 在交接目录根目录执行（确保相对路径能找到 `models/` 与 `configs/`）：
 
 ```bash
-# 带 OpenCV 调试窗口启动（默认常开待机，transport:=inherit 直接复用本机 ROS 2 通信）
+# 带 OpenCV 调试窗口启动（默认固定 ROS_DOMAIN_ID=74 对齐实机控制台，transport:=inherit）
 ros2 launch vision_depth rgbd_arm.launch.py
 
 # 无显示器环境（只跑服务等机械臂调用）
 ros2 launch vision_depth rgbd_arm.launch.py headless:=true
 
-# 同时打开 RViz 可视化
+# 同时打开 RViz 可视化（若需切换通信域或继承终端，可传 ros_domain_id:=<编号|inherit>）
 ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
 ```
 
-启动后 Gemini 336L 以 `aligned` 模式（帧同步 + 软件 D2C 对齐到彩色网格）保持常开同步（默认待机不乱发旧坐标），默认订阅 `/camera/color/image_raw` 与 `/camera/depth/image_raw`（及其对应的 `camera_info`）。若修改了 `camera_name` 或相机档位，请调整 `vision_lib/vision_depth/config/rgbd_capture.yaml` 与 `vision_lib/vision_depth/config/rgbd_arm.yaml` 并重新 `colcon build`。
+启动后 Gemini 336L 以 `aligned` 模式（帧同步 + 软件 D2C 对齐到彩色网格）保持常开同步（默认待机不乱发旧坐标），默认订阅 `/camera/color/image_raw` 与 `/camera/depth/image_raw`（及其对应的 `camera_info`），并将相机驱动、`rgbd_arm_node` 与 `rviz2` 统一运行在 **`ROS_DOMAIN_ID=74`**。若此前已启动旧版视觉进程，需停止后重新启动才会切换到域 `74`；若修改了 `camera_name` 或相机档位，请调整 `vision_lib/vision_depth/config/rgbd_capture.yaml` 与 `vision_lib/vision_depth/config/rgbd_arm.yaml` 并重新 `colcon build`。
 
 ---
 
@@ -82,11 +82,12 @@ ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
    - **`Space` / `C`**：通过 `/rgbd_arm/capture` 触发一次拍照（清空旧帧，连拍 5 帧融合计算并发布一次话题）
    - **`P`**：切换 `/rgbd_arm/set_continuous` 连续预览模式
    - **`D`**：开关深度图 | **`M`**：开关上表面掩码 | **`S`**：保存快照 | **`Q` / `Esc`**：退出
-2. **命令行 Trigger 服务触发**：
+2. **命令行 Trigger 服务触发**（另开终端调试前请先对齐通信域 `ROS_DOMAIN_ID=74`）：
    ```bash
+   export ROS_DOMAIN_ID=74
    ros2 service call /rgbd_arm/capture std_srvs/srv/Trigger {}
    ```
-3. **机械臂代码触发与订阅**：参考 [arm_demo/arm_client_example.py](arm_demo/arm_client_example.py)。
+3. **机械臂代码触发与订阅**：参考 [arm_demo/arm_client_example.py](arm_demo/arm_client_example.py)（未设置环境变量时默认连接域 `74`）。
 
 ---
 

@@ -1,10 +1,11 @@
 """机械臂侧本地联调示例：命令相机拍照 (/rgbd_arm/capture) 并读取 /rgbd_arm/targets。
 
-用法（确保已 source ROS 2 与 ros2_ws/install/setup.bash）：
-    python3 lab/arm_client_example.py
+用法（确保已 source ROS 2 与 install-arm/setup.bash；未设置 ROS_DOMAIN_ID 时默认使用 74）：
+    python3 arm_demo/arm_client_example.py
 """
 
 import math
+import os
 
 import rclpy
 from rclpy.node import Node
@@ -56,8 +57,10 @@ class ArmVisionClient(Node):
 
 
 def main():
+    os.environ.setdefault('ROS_DOMAIN_ID', '74')
     rclpy.init()
     node = ArmVisionClient()
+    node.get_logger().info(f'ROS_DOMAIN_ID={os.environ["ROS_DOMAIN_ID"]}')
     try:
         if node.trigger_once():
             for _ in range(10):
