@@ -23,18 +23,6 @@ import numpy as np
 from .primitives import MIN_PLANE_POINTS, backproject, fit_plane_ransac, label_clusters, voxel_downsample
 from .types import Intrinsics
 
-DEFAULT_GROUND_STATE_MAPPING: dict[str, int] = {
-    "absent": 0,
-    "unknown": 0,
-    "top_red_only": 1,
-    "top_blue_only": 2,
-    "top_split_red_left": 3,
-    "top_split_blue_left": 4,
-    "top_split_red_up": 5,
-    "top_split_blue_up": 6,
-    "block_red": 7,
-    "block_blue": 8,
-}
 DEFAULT_TARGET_STATE_MAPPING: dict[str, int] = {
     "unknown": 0,
     "top_red": 1,
@@ -43,6 +31,7 @@ DEFAULT_TARGET_STATE_MAPPING: dict[str, int] = {
     "block_red": 4,
     "block_blue": 5,
 }
+DEFAULT_GROUND_STATE_MAPPING = DEFAULT_TARGET_STATE_MAPPING
 
 
 @dataclass(frozen=True)
@@ -100,10 +89,7 @@ class OverheadParams:
     inner_mask_scale: float = 0.70
 
     ground_min_height_mm: float = 80.0
-    tower_min_height_mm: float = 400.0
     max_ground_height_mm: float = 450.0
-    x_split_mm: float = 0.0
-    depth_gap_fallback_mm: float = 200.0
     suction_clearance_radius_mm: float = 55.0
     suction_obstacle_margin_mm: float = 25.0
     clearance_max_obstacle_ratio: float = 0.08
@@ -1490,21 +1476,21 @@ def evaluate_suction_clearance(
     }
 
 
-def resolve_ground_state(
+def resolve_target_state(
     physical_class: str,
     color_layout: str,
     mapping: dict[str, int] | None = None,
 ) -> tuple[int, str]:
-    """把物理尺寸类别与俯视颜色排布映射为用户指定的状态编号。"""
-    table = mapping or DEFAULT_GROUND_STATE_MAPPING
+    """把物理尺寸类别与俯视颜色排布映射为精简吸盘状态编号。"""
+    table = mapping or DEFAULT_TARGET_STATE_MAPPING
     if color_layout == "unknown":
         key = "unknown"
     elif color_layout.startswith("split_"):
-        key = f"top_{color_layout}"
+        key = "top_split"
     elif color_layout == "red_only":
-        key = "block_red" if physical_class == "block" else "top_red_only"
+        key = "block_red" if physical_class == "block" else "top_red"
     elif color_layout == "blue_only":
-        key = "block_blue" if physical_class == "block" else "top_blue_only"
+        key = "block_blue" if physical_class == "block" else "top_blue"
     else:
         key = "unknown"
 
@@ -1515,45 +1501,13 @@ def resolve_ground_state(
     return 0, f"unmapped:{key}"
 
 
-def _select_left_right(
-    items: list[dict], x_split_mm: float
-) -> tuple[dict | None, dict | None, list[dict]]:
-    """严格按 x_split_mm 划分为左桶与右桶并各自选出最佳 1 个，禁止将同侧多目标强拆成左右。"""
-    left_bucket = [d for d in items if float(d["center_mm"][0]) < x_split_mm]
-    right_bucket = [d for d in items if float(d["center_mm"][0]) >= x_split_mm]
-
-    def _pick_best(bucket: list[dict]) -> tuple[dict | None, list[dict]]:
-        if not bucket:
-            return None, []
-        ranked = sorted(
-            bucket,
-            key=lambda d: (
-                float(d.get("score", 0.0)),
-                int(d.get("inlier_count", 0)),
-                -float(d.get("tilt_deg", 0.0)),
-            ),
-            reverse=True,
-        )
-        return ranked[0], ranked[1:]
-
-    left_best, left_dropped = _pick_best(left_bucket)
-    right_best, right_dropped = _pick_best(right_bucket)
-    return left_best, right_best, left_dropped + right_dropped
-
-
-def _split_left_right(items: list[dict], x_split_mm: float) -> tuple[dict | None, dict | None]:
-    """同一区域内按 x_split_mm 严格划分左右，同侧多目标仅保留最佳 1 个。"""
-    left_best, right_best, _ = _select_left_right(items, x_split_mm)
-    return left_best, right_best
-
-
 def _dedup_candidates_xy(
     indexed_objs: list[tuple[int, dict]],
     dedup_xy_mm: float,
     use_height: bool,
     conflict_height_mm: float,
 ) -> tuple[list[tuple[int, dict]], list[int]]:
-    """按 3D 水平中心距聚簇去重，避免同物理物块同时占塔顶和地面双槽位。"""
+    """按 3D 水平中心距聚簇去重，避免同一物理物块重复输出。"""
     if dedup_xy_mm <= 0 or len(indexed_objs) <= 1:
         return indexed_objs, []
 
@@ -1614,10 +1568,10 @@ def classify_overhead_scene(
     ground_state_mapping: dict[str, int] | None = None,
     has_ground_plane: bool = True,
 ) -> dict:
-    """将测量并判色后的候选目标区分为左右塔顶与左右地面物块。"""
+    """对地面吸盘目标做 3D 去重、高度门控、双偏航角融合并按可吸优先与左右顺序输出。"""
     params = params or OverheadParams()
     params.validate()
-    mapping = ground_state_mapping or DEFAULT_GROUND_STATE_MAPPING
+    mapping = ground_state_mapping or DEFAULT_TARGET_STATE_MAPPING
 
     decisions = [
         {
@@ -1628,8 +1582,6 @@ def classify_overhead_scene(
         for obj in objects
     ]
     valid_objs = [(idx, dict(obj, _orig_idx=idx)) for idx, obj in enumerate(objects) if obj.get("status") == "ok"]
-    tower_candidates: list[dict] = []
-    ground_candidates: list[dict] = []
 
     use_height = has_ground_plane and all(
         obj.get("height_above_ground_mm") is not None for _, obj in valid_objs
@@ -1649,115 +1601,78 @@ def classify_overhead_scene(
     for idx in dedup_dropped:
         decisions[idx]["rejected_reason"] = "dedup_3d_xy"
 
-    if use_height:
-        for idx, obj in valid_objs:
+    ground_candidates: list[dict] = []
+    for idx, obj in valid_objs:
+        if use_height:
             h_mm = float(obj["height_above_ground_mm"])
-            if h_mm >= params.tower_min_height_mm:
-                obj["role"] = "tower_top"
-                decisions[idx]["role"] = "tower_top"
-                tower_candidates.append(obj)
-            elif h_mm >= params.ground_min_height_mm:
-                obj["role"] = "ground_block"
-                decisions[idx]["role"] = "ground_block"
-                ground_candidates.append(obj)
-            else:
+            if h_mm < params.ground_min_height_mm:
                 decisions[idx]["rejected_reason"] = "below_ground_min_height"
-    elif len(valid_objs) >= 2:
-        zs = [float(obj["center_mm"][2]) for _, obj in valid_objs]
-        z_min, z_max = min(zs), max(zs)
-        if z_max - z_min >= params.depth_gap_fallback_mm:
-            z_mid = 0.5 * (z_min + z_max)
-            for idx, obj in valid_objs:
-                role = "tower_top" if float(obj["center_mm"][2]) <= z_mid else "ground_block"
-                obj["role"] = role
-                decisions[idx]["role"] = role
-                (tower_candidates if role == "tower_top" else ground_candidates).append(obj)
-        else:
-            for idx, obj in valid_objs:
-                role = "tower_top" if obj.get("class_name") == "top" else "ground_block"
-                obj["role"] = role
-                decisions[idx]["role"] = role
-                (tower_candidates if role == "tower_top" else ground_candidates).append(obj)
-    elif len(valid_objs) == 1:
-        idx, obj = valid_objs[0]
-        role = "tower_top" if obj.get("class_name") == "top" else "ground_block"
-        obj["role"] = role
-        decisions[idx]["role"] = role
-        (tower_candidates if role == "tower_top" else ground_candidates).append(obj)
+                continue
+            if params.max_ground_height_mm > 0 and h_mm > params.max_ground_height_mm:
+                decisions[idx]["rejected_reason"] = "above_max_ground_height"
+                continue
+        obj["role"] = "ground_target"
+        decisions[idx]["role"] = "ground_target"
+        ground_candidates.append(obj)
 
-    left_top, right_top, top_dropped = _select_left_right(tower_candidates, params.x_split_mm)
-    left_block, right_block, blk_dropped = _select_left_right(ground_candidates, params.x_split_mm)
+    ranked = sorted(
+        ground_candidates,
+        key=lambda obj: (
+            0 if bool(obj.get("graspable", True)) else 1,
+            float(obj["center_mm"][0]),
+            math.hypot(float(obj["center_mm"][0]), float(obj["center_mm"][1])),
+            float(obj.get("edge_rms_mm", 0.0)),
+        ),
+    )
+    for rank_idx, obj in enumerate(ranked):
+        decisions[obj["_orig_idx"]]["assigned_slot"] = f"target_{rank_idx}"
 
-    for slot_name, chosen in (
-        ("left_top", left_top),
-        ("right_top", right_top),
-        ("left_block", left_block),
-        ("right_block", right_block),
-    ):
-        if chosen is not None:
-            decisions[chosen["_orig_idx"]]["assigned_slot"] = slot_name
-    for dropped in top_dropped + blk_dropped:
-        decisions[dropped["_orig_idx"]]["rejected_reason"] = "same_side_conflict"
-
-    def _pack_top(obj: dict | None) -> dict:
-        if obj is None:
-            return {
-                "valid": False,
-                "center_m": [0.0, 0.0, 0.0],
-                "normal": [0.0, 0.0, -1.0],
-                "confidence": 0.0,
-            }
-        cx, cy, cz = (float(v) / 1000.0 for v in obj["center_mm"])
-        nx, ny, nz = (float(v) for v in obj["normal"])
-        return {
-            "valid": True,
-            "center_m": [cx, cy, cz],
-            "normal": [nx, ny, nz],
-            "confidence": float(obj.get("score", 0.0)),
-            "height_above_ground_m": (
-                None if obj.get("height_above_ground_mm") is None
-                else float(obj["height_above_ground_mm"]) / 1000.0
-            ),
-            "extent_mm": obj.get("extent_mm"),
-        }
-
-    def _pack_block(obj: dict | None) -> dict:
-        if obj is None:
-            state_id = int(mapping.get("absent", 0))
-            return {
-                "valid": False,
-                "state": state_id,
-                "label": "absent",
-                "center_m": [0.0, 0.0, 0.0],
-                "physical_class": "none",
-                "color_layout": "absent",
-            }
+    def _pack_target(obj: dict) -> dict:
         extent = obj.get("extent_mm") or [0.0, 0.0]
         mean_side = 0.5 * (float(extent[0]) + float(extent[1])) if extent[0] > 0 else 0.0
         layout = str(obj.get("color_layout") or "unknown")
+        nominal_mm = obj.get("nominal_size_mm")
         if layout.startswith("split_"):
             physical_class = "top"
+        elif nominal_mm is not None and float(nominal_mm) > 0:
+            physical_class = "block" if float(nominal_mm) > params.size_split_mm else "top"
         elif mean_side > 0:
             physical_class = "block" if mean_side > params.size_split_mm else "top"
         else:
             physical_class = str(obj.get("class_name") or "block")
-        state_id, label = resolve_ground_state(physical_class, layout, mapping)
+
+        state_id, label = resolve_target_state(physical_class, layout, mapping)
+        geom_yaw = fold_square_yaw(float(obj.get("yaw_rad", 0.0)))
+        color_angle = obj.get("color_angle_deg")
+        if layout.startswith("split_") and color_angle is not None:
+            yaw_rad = resolve_directed_yaw(geom_yaw, float(color_angle))
+        else:
+            yaw_rad = geom_yaw
+
         cx, cy, cz = (float(v) / 1000.0 for v in obj["center_mm"])
         return {
-            "valid": True,
             "state": state_id,
             "label": label,
-            "center_m": [cx, cy, cz],
             "physical_class": physical_class,
+            "center_m": [cx, cy, cz],
+            "yaw_rad": float(yaw_rad),
+            "geom_yaw_rad": float(geom_yaw),
+            "graspable": bool(obj.get("graspable", True)),
+            "tilt_deg": float(obj.get("tilt_deg", 0.0)),
+            "edge_rms_mm": float(obj.get("edge_rms_mm", 0.0)),
+            "clearance_obstacle_ratio": float(obj.get("clearance_obstacle_ratio", 0.0)),
+            "confidence": float(obj.get("score", 0.0)),
             "color_layout": layout,
+            "color_angle_deg": color_angle,
+            "height_above_ground_m": (
+                None if obj.get("height_above_ground_mm") is None
+                else float(obj["height_above_ground_mm"]) / 1000.0
+            ),
             "extent_mm": extent,
         }
 
     return {
-        "left_top": _pack_top(left_top),
-        "right_top": _pack_top(right_top),
-        "left_block": _pack_block(left_block),
-        "right_block": _pack_block(right_block),
+        "targets": [_pack_target(obj) for obj in ranked],
         "decisions": decisions,
         "params": asdict(params),
     }

@@ -175,46 +175,46 @@ def test_overhead_color_layouts_and_custom_mapping():
     assert judge_overhead_layout(hsv, (0, 0, 100, 100), thresholds, mask=mask).layout == 'split_blue_up'
 
 
-def test_classify_overhead_scene_four_targets_and_partial_visibility():
-    """支持四目标同帧、仅见塔顶、仅见地面物块以及用户自定义状态数字编码。"""
+def test_classify_overhead_scene_targets_sorting_and_yaw():
+    """验证精简吸盘目标列表、自定义状态映射、高度过滤与双偏航角输出。"""
     custom_map = {
-        'absent': 99,
         'unknown': 0,
-        'top_red_only': 11,
-        'top_blue_only': 12,
-        'top_split_red_left': 13,
-        'top_split_blue_left': 14,
-        'top_split_red_up': 15,
-        'top_split_blue_up': 16,
+        'top_red': 11,
+        'top_blue': 12,
+        'top_split': 13,
         'block_red': 21,
         'block_blue': 22,
     }
     objs = [
-        {'status': 'ok', 'center_mm': [220.0, -150.0, 1000.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 550.0, 'extent_mm': [198.0, 195.0],
-         'class_name': 'top', 'score': 0.91, 'color_layout': 'split_red_left'},
-        {'status': 'ok', 'center_mm': [-210.0, -140.0, 1000.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 550.0, 'extent_mm': [199.0, 197.0],
-         'class_name': 'top', 'score': 0.94, 'color_layout': 'red_only'},
-        {'status': 'ok', 'center_mm': [-180.0, 180.0, 1350.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 200.0, 'extent_mm': [198.0, 196.0],
-         'class_name': 'block', 'score': 0.80, 'color_layout': 'red_only'},  # YOLO误标成block，应靠200mm尺寸纠回top
-        {'status': 'ok', 'center_mm': [200.0, 190.0, 1200.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 350.0, 'extent_mm': [346.0, 344.0],
-         'class_name': 'block', 'score': 0.92, 'color_layout': 'blue_only'},
+        # 右侧红蓝对半 200mm（蓝->红在 +112° 方向，几何角 +20° -> 应吸附到 +110°）
+        {'status': 'ok', 'center_mm': [200.0, 120.0, 1400.0], 'yaw_rad': np.radians(20.0),
+         'height_above_ground_mm': 200.0, 'extent_mm': [198.0, 195.0], 'nominal_size_mm': 200.0,
+         'graspable': True, 'class_name': 'top', 'score': 0.91,
+         'color_layout': 'split_blue_up', 'color_angle_deg': 112.0},
+        # 左侧 200mm 纯红（YOLO 误标为 block，应靠尺寸纠回 top_red，且 yaw 保持 [-pi/4, pi/4)）
+        {'status': 'ok', 'center_mm': [-180.0, 180.0, 1400.0], 'yaw_rad': np.radians(-18.0),
+         'height_above_ground_mm': 200.0, 'extent_mm': [198.0, 196.0], 'nominal_size_mm': 200.0,
+         'graspable': True, 'class_name': 'block', 'score': 0.80,
+         'color_layout': 'red_only', 'color_angle_deg': None},
+        # 高处塔顶（550mm > max_ground_height_mm=450mm），在地面模式应被过滤
+        {'status': 'ok', 'center_mm': [-210.0, -140.0, 1050.0], 'yaw_rad': 0.0,
+         'height_above_ground_mm': 550.0, 'extent_mm': [199.0, 197.0], 'nominal_size_mm': 200.0,
+         'graspable': True, 'class_name': 'top', 'score': 0.94, 'color_layout': 'red_only'},
+        # 不可吸 350mm 蓝块（即便 x 在最左，graspable=False 也应排到可吸目标之后）
+        {'status': 'ok', 'center_mm': [-320.0, 190.0, 1250.0], 'yaw_rad': np.radians(12.0),
+         'height_above_ground_mm': 350.0, 'extent_mm': [346.0, 344.0], 'nominal_size_mm': 350.0,
+         'graspable': False, 'class_name': 'block', 'score': 0.92, 'color_layout': 'blue_only'},
     ]
     scene = classify_overhead_scene(objs, ground_state_mapping=custom_map, has_ground_plane=True)
-    assert scene['left_top']['valid'] and scene['right_top']['valid']
-    assert scene['left_top']['center_m'] == pytest.approx([-0.21, -0.14, 1.0])
-    assert scene['right_top']['center_m'] == pytest.approx([0.22, -0.15, 1.0])
-    assert scene['left_block']['state'] == 11 and scene['left_block']['physical_class'] == 'top'
-    assert scene['right_block']['state'] == 22 and scene['right_block']['physical_class'] == 'block'
-
-    # 仅出现右侧单个地面物块时，左右塔顶无效、左侧地面按 absent 编码
-    partial = classify_overhead_scene([objs[3]], ground_state_mapping=custom_map, has_ground_plane=True)
-    assert not partial['left_top']['valid'] and not partial['right_top']['valid']
-    assert partial['left_block']['state'] == 99
-    assert partial['right_block']['state'] == 22
+    targets = scene['targets']
+    assert len(targets) == 3
+    assert scene['decisions'][2]['rejected_reason'] == 'above_max_ground_height'
+    # 排序：graspable=True 先按 X 从左到右 (-0.18 -> +0.20)，graspable=False 殿后 (-0.32)
+    assert [t['state'] for t in targets] == [11, 13, 22]
+    assert targets[0]['center_m'] == pytest.approx([-0.18, 0.18, 1.4])
+    assert np.degrees(targets[0]['yaw_rad']) == pytest.approx(-18.0, abs=1e-4)
+    assert np.degrees(targets[1]['yaw_rad']) == pytest.approx(110.0, abs=1e-4)
+    assert targets[2]['graspable'] is False
 
 
 def test_containment_suppression_keeps_single_enclosing_box():
@@ -366,78 +366,76 @@ def test_nominal_ground_normal_and_workspace_depth_cap():
 
     scene = classify_overhead_scene(
         [
-            {'status': 'ok', 'center_mm': [150.0, 0.0, 1400.0], 'normal': [0, 0, -1],
+            {'status': 'ok', 'center_mm': [150.0, 0.0, 1400.0], 'yaw_rad': 0.1,
              'height_above_ground_mm': None, 'extent_mm': [345.0, 344.0],
              'class_name': 'block', 'score': 0.90, 'color_layout': 'red_only'},
-            {'status': 'ok', 'center_mm': [-200.0, 0.0, 2300.0], 'normal': [0, 0, -1],
+            {'status': 'ok', 'center_mm': [-200.0, 0.0, 2300.0], 'yaw_rad': 0.0,
              'height_above_ground_mm': None, 'extent_mm': [200.0, 200.0],
              'class_name': 'top', 'score': 0.70, 'color_layout': 'blue_only'},
         ],
         has_ground_plane=False,
     )
-    assert scene['right_block']['valid'] is True
-    assert scene['left_top']['valid'] is False
+    assert len(scene['targets']) == 1
+    assert scene['targets'][0]['center_m'] == pytest.approx([0.15, 0.0, 1.4])
+    assert scene['decisions'][1]['rejected_reason'] == 'beyond_max_object_z'
 
 
-def test_scene_3d_dedup_and_strict_left_right_split():
-    """同 XY 位置不重占 R_TOP/R_BLK；同侧双正 X 不得强拆成 L_TOP + R_TOP。"""
-    # 1. 同一物理位置（XY 间距 ~17mm < 130mm）出现两个候选 -> 只保留更优的 1 个
+def test_scene_3d_dedup_and_multi_target_retention():
+    """同 XY 位置 3D 去重不重复输出；同侧多个不同物块全部保留并按 X 从左到右排列。"""
     dup_objs = [
-        {'status': 'ok', 'center_mm': [115.0, 25.0, 1050.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 550.0, 'extent_mm': [200.0, 198.0],
+        {'status': 'ok', 'center_mm': [115.0, 25.0, 1250.0], 'yaw_rad': 0.0,
+         'height_above_ground_mm': 350.0, 'extent_mm': [348.0, 346.0],
          'fill_ratio': 0.96, 'tilt_deg': 2.0, 'inlier_count': 2400,
-         'class_name': 'top', 'score': 0.88, 'color_layout': 'red_only'},
-        {'status': 'ok', 'center_mm': [111.0, 9.0, 1280.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 320.0, 'extent_mm': [190.0, 175.0],
+         'class_name': 'block', 'score': 0.88, 'color_layout': 'red_only'},
+        {'status': 'ok', 'center_mm': [111.0, 9.0, 1380.0], 'yaw_rad': 0.0,
+         'height_above_ground_mm': 220.0, 'extent_mm': [190.0, 175.0],
          'fill_ratio': 0.80, 'tilt_deg': 12.0, 'inlier_count': 900,
-         'class_name': 'block', 'score': 0.78, 'color_layout': 'split_red_left'},
+         'class_name': 'top', 'score': 0.78, 'color_layout': 'split_red_left'},
     ]
     scene_dup = classify_overhead_scene(dup_objs, has_ground_plane=True)
-    assert scene_dup['right_top']['valid'] is True
-    assert scene_dup['right_block']['valid'] is False
+    assert len(scene_dup['targets']) == 1
+    assert scene_dup['targets'][0]['state'] == 4  # block_red
     assert scene_dup['decisions'][1]['rejected_reason'] == 'dedup_3d_xy'
 
-    # 2. 右侧出现两个正 X 塔顶候选 -> left_top 严格 invalid，right_top 取最佳 1 个
+    # 右侧同侧两个不同物块应均保留，且按 X 升序排列
     same_side_objs = [
-        {'status': 'ok', 'center_mm': [120.0, -30.0, 1050.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 550.0, 'extent_mm': [200.0, 198.0],
-         'class_name': 'top', 'score': 0.91, 'color_layout': 'red_only'},
-        {'status': 'ok', 'center_mm': [320.0, 20.0, 1040.0], 'normal': [0, 0, -1],
-         'height_above_ground_mm': 560.0, 'extent_mm': [202.0, 199.0],
+        {'status': 'ok', 'center_mm': [320.0, 20.0, 1400.0], 'yaw_rad': 0.2,
+         'height_above_ground_mm': 200.0, 'extent_mm': [202.0, 199.0],
          'class_name': 'top', 'score': 0.72, 'color_layout': 'blue_only'},
+        {'status': 'ok', 'center_mm': [120.0, -30.0, 1400.0], 'yaw_rad': -0.1,
+         'height_above_ground_mm': 200.0, 'extent_mm': [200.0, 198.0],
+         'class_name': 'top', 'score': 0.91, 'color_layout': 'red_only'},
     ]
     scene_side = classify_overhead_scene(same_side_objs, has_ground_plane=True)
-    assert scene_side['left_top']['valid'] is False
-    assert scene_side['right_top']['valid'] is True
-    assert scene_side['right_top']['center_m'] == pytest.approx([0.12, -0.03, 1.05])
-    assert scene_side['decisions'][0]['assigned_slot'] == 'right_top'
-    assert scene_side['decisions'][1]['rejected_reason'] == 'same_side_conflict'
+    assert len(scene_side['targets']) == 2
+    assert scene_side['targets'][0]['center_m'] == pytest.approx([0.12, -0.03, 1.4])
+    assert scene_side['targets'][1]['center_m'] == pytest.approx([0.32, 0.02, 1.4])
 
 
 def test_load_arm_config_and_pipeline_role_writeback():
-    """验证 configs/arm_vision.yaml 新参数加载及 ArmPipeline 渲染角色回写。"""
+    """验证 configs/arm_vision.yaml 新参数加载及 ArmPipeline 偏航角与渲染回写。"""
     from types import SimpleNamespace as NS
     from vision_depth.arm_pipeline import ArmPipeline, load_arm_config, render_arm_result
     from vision.types import Detection
 
     mapping, params, thresholds, color_cfg, layout_cfg = load_arm_config(ROOT / 'configs/arm_vision.yaml')
+    assert params.proposal_mode == 'yolo_roi'
+    assert params.use_fixed_square_fit is True
     assert params.max_top_tilt_deg == pytest.approx(18.0)
     assert params.max_object_z_mm == pytest.approx(2000.0)
     assert params.dedup_xy_mm == pytest.approx(130.0)
-    assert params.min_top_extent_mm == pytest.approx(120.0)
-    assert params.max_top_extent_mm == pytest.approx(430.0)
 
     w, h = 320, 240
     color = np.full((h, w, 3), 120, dtype=np.uint8)
-    depth = np.full((h, w), 1600, dtype=np.uint16)
-    depth[40:100, 180:240] = 1050
-    color[40:100, 180:240] = (0, 0, 220)
+    depth = np.full((h, w), 1000, dtype=np.uint16)
+    intr = Intrinsics(fx=300.0, fy=300.0, cx=160.0, cy=120.0, width=w, height=h)
+    box = _draw_rotated_cube_scene(depth, color, intr, (90.0, -30.0), 200.0, 800.0, 15.0, split_color=True)
 
     class StubDet:
         def detect(self, _img):
             return [
-                Detection((180, 40, 240, 100), 'block', 0, 0.85),
-                Detection((186, 60, 234, 96), 'top', 1, 0.65),
+                Detection(box, 'block', 0, 0.85),
+                Detection((box[0] + 6, box[1] + 6, box[2] - 6, box[3] - 6), 'top', 1, 0.65),
             ]
 
     ci = {'width': w, 'height': h, 'frame_id': 'camera_color_optical_frame',
@@ -458,8 +456,12 @@ def test_load_arm_config_and_pipeline_role_writeback():
                        ground_state_mapping=mapping, layout_cfg=layout_cfg)
     res = pipe({'pairs': [pair], 'ci': ci, 'di': dict(ci)})
     assert len(res['objects']) == 1
-    assert res['objects'][0]['role'] == 'tower_top'
-    assert res['objects'][0]['assigned_slot'] == 'right_top'
+    assert res['objects'][0]['role'] == 'ground_target'
+    assert res['objects'][0]['assigned_slot'] == 'target_0'
+    targets = res['scene']['targets']
+    assert len(targets) == 1
+    assert targets[0]['state'] == 3
+    assert np.degrees(targets[0]['yaw_rad']) == pytest.approx(15.0, abs=2.5)
     canvas = render_arm_result(res, {'color_fps': 30.0, 'depth_fps': 30.0})
     assert canvas.shape[0] >= h
 

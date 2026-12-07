@@ -10,6 +10,7 @@ find_package(vision_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RgbdCandidate.msg"
   "msg/RgbdCandidateArray.msg"
+  "msg/ArmTarget.msg"
   "msg/ArmTargets.msg"
   DEPENDENCIES std_msgs geometry_msgs vision_msgs
 )

@@ -4,6 +4,8 @@
     python3 lab/arm_client_example.py
 """
 
+import math
+
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -12,7 +14,7 @@ from vision_interfaces.msg import ArmTargets
 
 
 class ArmVisionClient(Node):
-    """演示机械臂如何先命令拍照，再接收左右塔顶上表面中心与地面状态。"""
+    """演示机械臂如何先命令拍照，再从 msg.targets 读取状态、中心、偏航角与可吸状态。"""
 
     def __init__(self):
         super().__init__('arm_vision_client_demo')
@@ -29,14 +31,15 @@ class ArmVisionClient(Node):
     def _on_targets(self, msg: ArmTargets):
         self.latest_msg = msg
         self.get_logger().info(
-            f'收到 /rgbd_arm/targets ({msg.header.frame_id}, timestamp_ns={msg.timestamp_ns}): '
-            f'left_top=({msg.left_top_valid}, {msg.left_top_center.x:.4f}, '
-            f'{msg.left_top_center.y:.4f}, {msg.left_top_center.z:.4f})m | '
-            f'right_top=({msg.right_top_valid}, {msg.right_top_center.x:.4f}, '
-            f'{msg.right_top_center.y:.4f}, {msg.right_top_center.z:.4f})m | '
-            f'left_block={msg.left_block_state}({msg.left_block_label}) | '
-            f'right_block={msg.right_block_state}({msg.right_block_label})'
+            f'收到 /rgbd_arm/targets ({msg.header.frame_id}, '
+            f'total={len(msg.targets)}): {msg.status_text}'
         )
+        for idx, t in enumerate(t for t in msg.targets if t.graspable):
+            self.get_logger().info(
+                f'  可吸 #{idx}: state={t.state} '
+                f'center=({t.center.x:+.4f}, {t.center.y:+.4f}, {t.center.z:+.4f})m '
+                f'yaw={t.yaw_rad:+.3f}rad ({math.degrees(t.yaw_rad):+.1f}deg)'
+            )
 
     def trigger_once(self, timeout_s: float = 5.0) -> bool:
         if not self.capture_client.wait_for_service(timeout_sec=timeout_s):
@@ -57,7 +60,6 @@ def main():
     node = ArmVisionClient()
     try:
         if node.trigger_once():
-            # 稍作 spin 确保回调收到刚发布的 ArmTargets 消息
             for _ in range(10):
                 rclpy.spin_once(node, timeout_sec=0.05)
                 if node.latest_msg is not None:

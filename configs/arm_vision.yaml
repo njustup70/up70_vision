@@ -1,49 +1,55 @@
-# 俯视机械臂视觉配置：地面摆放状态数字映射表与高度/尺寸阈值。
-# 修改数字编号后无需改代码，重启节点即可生效。
+# 俯视吸盘机械臂视觉配置：物块状态编号、固定正方形 L-Shape 偏航角与吸盘净空阈值。
+# 修改参数后无需改代码，重启节点即可生效。
 
 # ==============================================================================
-# 1. 地面左右两个物块的摆放状况数字映射表（由用户自行指定，取值 0~255）
+# 1. 目标状态编号映射表（取值 0~255，与 ArmTarget.msg 常量一致）
 # ==============================================================================
-ground_state_mapping:
-  absent: 0                  # 画面地面区未检测到该侧物块
-  unknown: 0                 # 检测到物块但颜色/朝向不确定
-  top_red_only: 1            # 200 mm 塔顶：纯红朝上（蓝在下方）
-  top_blue_only: 2           # 200 mm 塔顶：纯蓝朝上（红在下方）
-  top_split_red_left: 3      # 200 mm 塔顶：俯视同时见红蓝，红在左、蓝在右
-  top_split_blue_left: 4     # 200 mm 塔顶：俯视同时见红蓝，蓝在左、红在右
-  top_split_red_up: 5        # 200 mm 塔顶：俯视同时见红蓝，红在图像上方、蓝在下方
-  top_split_blue_up: 6       # 200 mm 塔顶：俯视同时见红蓝，蓝在图像上方、红在下方
-  block_red: 7               # 350 mm 纯红方块
-  block_blue: 8              # 350 mm 纯蓝方块
+target_state_mapping:
+  unknown: 0                 # 颜色/朝向不确定
+  top_red: 1                 # 200 mm 塔顶：纯红朝上
+  top_blue: 2                # 200 mm 塔顶：纯蓝朝上
+  top_split: 3               # 200 mm 塔顶：红蓝对半朝上（方向看 yaw_rad）
+  block_red: 4               # 350 mm 纯红方块
+  block_blue: 5              # 350 mm 纯蓝方块
 
 # ==============================================================================
-# 2. 俯视分离塔顶与地面物块的物理参数（米制字段自动换算为内部毫米）
+# 2. 俯视 3D 定位、固定正方形拟合与吸盘净空参数（米制字段自动换算为毫米）
 # ==============================================================================
 overhead:
-  # 塔顶与地面物块离地高度边界（m）：>= tower_min_height_m 判定为塔顶，
-  # [ground_min_height_m, tower_min_height_m) 判定为地面物块。
-  tower_min_height_m: 0.40
+  # 候选提议模式：yolo_roi（YOLO 框+框外生长）| hybrid（YOLO+纯3D互补）| depth_only（无YOLO纯3D）
+  proposal_mode: yolo_roi
+
+  # 地面物块离地高度范围（m）：覆盖 200 mm 塔顶与 350 mm 方块；max_ground_height_m=0.0 不设上限
   ground_min_height_m: 0.08
+  max_ground_height_m: 0.45
   min_object_height_m: 0.06
 
-  # 相机到地面的兜底标称距离（m）与标称地面法向（相机光学系：X右、Y下、Z前）。
-  # nominal_ground_z_m 为 0.0 表示仅使用背景地面 RANSAC 自动拟合；
-  # 强烈建议按实测支架离地高度填写（例如 1.60），避免地面被遮挡时退化为无地面模式。
+  # 相机到地面的兜底标称距离（m）与标称地面法向（光学系：X右、Y下、Z前）。
+  # nominal_ground_z_m 为 0.0 表示优先使用背景最远层 RANSAC 拟合。
   nominal_ground_z_m: 0.0
   nominal_ground_normal: [0.0, 0.0, -1.0]
-
-  # 无地面平面时生效的工作区深度上限（m），排除 > 2.0 m 的远景背景干扰深度分层。
+  ground_band_mm: 90.0
   max_object_z_m: 2.0
 
-  # 仅检测到单个目标或同侧多目标时，按光学系 X 与 x_split_m 划分左右（m），0.0 表示光轴中心。
-  x_split_m: 0.0
+  # YOLO 框外共面生长像素外扩与纯 3D 高度切片参数
+  region_grow_pad_px: 120
+  depth_top_height_band_mm: [155.0, 245.0]
+  depth_block_height_band_mm: [305.0, 395.0]
 
-  # 连拍与俯视去重参数（通用双类权重包含度抑制 + 3D 水平中心去重）
+  # 固定边长（200 / 350 mm）L-Shape 正方形拟合与内缩判色掩码比例
+  use_fixed_square_fit: true
+  fixed_fit_max_residual_mm: 20.0
+  inner_mask_scale: 0.70
+
+  # 吸盘上方圆柱安全净空参数
+  suction_clearance_radius_mm: 55.0
+  suction_obstacle_margin_mm: 25.0
+  clearance_max_obstacle_ratio: 0.08
+
+  # 连拍融合、去重、多平面剥离与可抓性门控参数
   dedup_box_iou: 0.55
   dedup_box_contain: 0.65
   dedup_xy_mm: 130.0
-
-  # 深度滤波、框内多平面剥离、可抓性门控与边界去飞点参数
   min_burst_valid_ratio: 0.5
   min_depth_mm: 150.0
   max_depth_mm: 4000.0
@@ -63,10 +69,9 @@ overhead:
   center_support_radius_mm: 25.0
   min_center_support_ratio: 0.50
   size_split_mm: 275.0
-  depth_gap_fallback_mm: 200.0
 
 # ==============================================================================
-# 3. 俯视判色与分割朝向参数（HSV 颜色范围仍复用 configs/color_thresholds.yaml）
+# 3. 俯视判色与红蓝分割参数（HSV 颜色范围复用 configs/color_thresholds.yaml）
 # ==============================================================================
 color_layout:
   color_thresholds_file: configs/color_thresholds.yaml

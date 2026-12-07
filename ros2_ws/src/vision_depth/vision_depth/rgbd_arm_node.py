@@ -85,16 +85,21 @@ class RgbdArmNode(Node):
         ):
             raise ValueError('invalid timing or burst parameters')
 
-        classes = list(c['target_classes'])
-        if classes == [-1]:
-            classes = []
-        names = list(c['class_names'])
-        if names == ['']:
-            names = []
-        detector, self.model = checked_detector(
-            c['weights'], c['imgsz'], c['conf'], c['iou'], classes, names, c['max_detections']
-        )
         mapping, overhead_params, thresholds, color_cfg, layout_cfg = load_arm_config(c['arm_config_file'])
+        weights_str = str(c['weights']).strip()
+        if overhead_params.proposal_mode == 'depth_only' and not weights_str:
+            detector = None
+            self.model = {'proposal_mode': 'depth_only', 'weights': None}
+        else:
+            classes = list(c['target_classes'])
+            if classes == [-1]:
+                classes = []
+            names = list(c['class_names'])
+            if names == ['']:
+                names = []
+            detector, self.model = checked_detector(
+                weights_str, c['imgsz'], c['conf'], c['iou'], classes, names, c['max_detections']
+            )
         self.arm_config = {
             'file': str(Path(c['arm_config_file']).expanduser().resolve()),
             'mapping': mapping,

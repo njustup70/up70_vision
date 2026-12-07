@@ -137,32 +137,30 @@ def _install_arm_ros_stubs(monkeypatch):
                 self.orientation = Quaternion()
 
     @dataclass
-    class ArmTargets:
+    class ArmTarget:
         STATE_UNKNOWN = 0
+        STATE_TOP_RED = 1
+        STATE_TOP_BLUE = 2
+        STATE_TOP_SPLIT = 3
+        STATE_BLOCK_RED = 4
+        STATE_BLOCK_BLUE = 5
+        state: int = 0
+        center: Point = None
+        yaw_rad: float = 0.0
+        graspable: bool = False
+
+        def __post_init__(self):
+            self.center = self.center or Point()
+
+    @dataclass
+    class ArmTargets:
         header: Header = None
-        timestamp_ns: int = 0
-        left_top_valid: bool = False
-        left_top_center: Point = None
-        left_top_normal: Vector3 = None
-        right_top_valid: bool = False
-        right_top_center: Point = None
-        right_top_normal: Vector3 = None
-        left_block_state: int = 0
-        right_block_state: int = 0
-        left_block_valid: bool = False
-        right_block_valid: bool = False
-        left_top_confidence: float = 0.0
-        right_top_confidence: float = 0.0
-        left_block_label: str = ''
-        right_block_label: str = ''
+        targets: list = None
         status_text: str = ''
 
         def __post_init__(self):
             self.header = self.header or Header()
-            self.left_top_center = self.left_top_center or Point()
-            self.left_top_normal = self.left_top_normal or Vector3()
-            self.right_top_center = self.right_top_center or Point()
-            self.right_top_normal = self.right_top_normal or Vector3()
+            self.targets = list(self.targets or [])
 
     @dataclass
     class Duration:
@@ -276,6 +274,7 @@ def _install_arm_ros_stubs(monkeypatch):
 
     vision_if_mod = ModuleType('vision_interfaces')
     vision_if_msg = ModuleType('vision_interfaces.msg')
+    vision_if_msg.ArmTarget = ArmTarget
     vision_if_msg.ArmTargets = ArmTargets
     vision_if_msg.RgbdCandidate = RgbdCandidate
     vision_if_msg.RgbdCandidateArray = object
@@ -311,23 +310,46 @@ def _install_arm_ros_stubs(monkeypatch):
     return Trigger, SetBool
 
 
-def _make_d435i_overhead_frame(stamp_sec: int, ground_z_mm=1600, top_z_mm=1050):
-    """构造 320x240 俯视 D435i 对齐彩深消息（含左塔顶、右红蓝横放地面块）。"""
+def _draw_rot_ground_cube(depth_mm, color_bgr, fx, fy, cx_px, cy_px,
+                          center_xy_mm, size_mm, top_z_mm, yaw_deg, split_color=False):
+    import cv2
+    cx, cy = float(center_xy_mm[0]), float(center_xy_mm[1])
+    half = 0.5 * float(size_mm)
+    rad = np.radians(float(yaw_deg))
+    c, s = float(np.cos(rad)), float(np.sin(rad))
+
+    def _poly(pts):
+        rx = cx + pts[:, 0] * c - pts[:, 1] * s
+        ry = cy + pts[:, 0] * s + pts[:, 1] * c
+        u = np.round(fx * rx / top_z_mm + cx_px).astype(np.int32)
+        v = np.round(fy * ry / top_z_mm + cy_px).astype(np.int32)
+        return np.column_stack((u, v)).reshape((-1, 1, 2))
+
+    full = _poly(np.array([[-half, -half], [half, -half], [half, half], [-half, half]], dtype=np.float64))
+    mask = np.zeros(depth_mm.shape, dtype=np.uint8)
+    cv2.fillPoly(mask, [full], 255)
+    depth_mm[mask > 0] = int(round(top_z_mm))
+    if split_color:
+        b_poly = _poly(np.array([[-half, -half], [0.0, -half], [0.0, half], [-half, half]], dtype=np.float64))
+        r_poly = _poly(np.array([[0.0, -half], [half, -half], [half, half], [0.0, half]], dtype=np.float64))
+        cv2.fillPoly(color_bgr, [b_poly], (220, 0, 0))
+        cv2.fillPoly(color_bgr, [r_poly], (0, 0, 220))
+    else:
+        cv2.fillPoly(color_bgr, [full], (0, 0, 220))
+    ys, xs = np.nonzero(mask > 0)
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+
+def _make_d435i_overhead_frame(stamp_sec: int, ground_z_mm=1000, top_z_mm=800):
+    """构造 320x240 俯视对齐彩深消息（含左侧旋转纯红塔顶 + 右侧旋转红蓝对半塔顶）。"""
     w, h = 320, 240
     color = np.full((h, w, 3), 120, dtype=np.uint8)
     depth = np.full((h, w), ground_z_mm, dtype=np.uint16)
 
-    # 左上区域放一个 200mm 塔顶（离地 550mm -> z=1050mm）
-    # (u1, v1, u2, v2) = (50, 40, 110, 100)
-    depth[40:100, 50:110] = top_z_mm
-    color[40:70, 50:110] = (0, 0, 220)
-    color[70:100, 50:110] = (220, 0, 0)
-
-    # 右下区域放一个 200mm 地面块（离地 200mm -> z=1400mm，左红右蓝）
-    # (u1, v1, u2, v2) = (200, 130, 250, 180)
-    depth[130:180, 200:250] = ground_z_mm - 200
-    color[130:180, 200:225] = (0, 0, 220)
-    color[130:180, 225:250] = (220, 0, 0)
+    box_l = _draw_rot_ground_cube(depth, color, 300.0, 300.0, 160.0, 120.0,
+                                  (-180.0, -40.0), 200.0, top_z_mm, -18.0, split_color=False)
+    box_r = _draw_rot_ground_cube(depth, color, 300.0, 300.0, 160.0, 120.0,
+                                  (170.0, 40.0), 200.0, top_z_mm, 125.0, split_color=True)
 
     info = NS(
         width=w, height=h,
@@ -350,7 +372,7 @@ def _make_d435i_overhead_frame(stamp_sec: int, ground_z_mm=1600, top_z_mm=1050):
         data=depth.tobytes(),
         header=NS(frame_id='camera_color_optical_frame', stamp=NS(sec=stamp_sec, nanosec=0)),
     )
-    return info, c_msg, d_msg
+    return info, c_msg, d_msg, box_l, box_r
 
 
 def test_rgbd_arm_node_standby_trigger_and_publish(monkeypatch, tmp_path):
@@ -365,11 +387,13 @@ def test_rgbd_arm_node_standby_trigger_and_publish(monkeypatch, tmp_path):
     from vision.types import Detection
     arm_mod = importlib.import_module('vision_depth.rgbd_arm_node')
 
+    info0, c0, d0, box_l, box_r = _make_d435i_overhead_frame(10)
+
     class StubDetector:
         def detect(self, image):
             return [
-                Detection((50, 40, 110, 100), 'top', 1, 0.95),
-                Detection((200, 130, 250, 180), 'top', 1, 0.90),
+                Detection(box_l, 'top', 1, 0.95),
+                Detection(box_r, 'top', 1, 0.90),
             ]
 
     monkeypatch.setattr(
@@ -392,11 +416,10 @@ def test_rgbd_arm_node_standby_trigger_and_publish(monkeypatch, tmp_path):
     node = arm_mod.RgbdArmNode()
     try:
         # 1. 默认待机：收流但不入队计算，也不发布话题
-        info, c1, d1 = _make_d435i_overhead_frame(10)
-        node.subs['/camera/color/camera_info'].cb(info)
-        node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info)
-        node.subs['/camera/color/image_raw'].cb(c1)
-        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d1)
+        node.subs['/camera/color/camera_info'].cb(info0)
+        node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info0)
+        node.subs['/camera/color/image_raw'].cb(c0)
+        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d0)
         assert node.sync.counts['color_received'] == 0
         assert node.pubs['/rgbd_arm/targets'].messages == []
 
@@ -417,7 +440,7 @@ def test_rgbd_arm_node_standby_trigger_and_publish(monkeypatch, tmp_path):
         assert node._active_capture is not None
 
         for sec in (11, 12, 13, 14):
-            _, c_msg, d_msg = _make_d435i_overhead_frame(sec)
+            _, c_msg, d_msg, _, _ = _make_d435i_overhead_frame(sec)
             node.subs['/camera/color/image_raw'].cb(c_msg)
             node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d_msg)
 
@@ -431,14 +454,20 @@ def test_rgbd_arm_node_standby_trigger_and_publish(monkeypatch, tmp_path):
         msgs = node.pubs['/rgbd_arm/targets'].messages
         assert len(msgs) == 1
         msg = msgs[0]
-        assert msg.timestamp_ns == 12_000_000_000
         assert msg.header.stamp.sec == 12 and msg.header.stamp.nanosec == 0
-        assert msg.left_top_valid is True and msg.right_top_valid is False
-        assert msg.left_top_center.z == pytest.approx(1.05, abs=0.01)
-        assert msg.left_top_center.x < 0.0
-        assert msg.right_block_valid is True and msg.left_block_valid is False
-        assert msg.right_block_state == 3  # 默认 top_split_red_left = 3
-        assert msg.left_block_state == 0   # absent = 0
+        assert len(msg.targets) == 2
+        left_t, right_t = msg.targets[0], msg.targets[1]
+        assert left_t.state == 1 and left_t.graspable is True
+        assert left_t.center.x == pytest.approx(-0.18, abs=0.006)
+        assert left_t.center.y == pytest.approx(-0.04, abs=0.006)
+        assert left_t.center.z == pytest.approx(0.80, abs=0.005)
+        assert np.degrees(left_t.yaw_rad) == pytest.approx(-18.0, abs=3.0)
+
+        assert right_t.state == 3 and right_t.graspable is True
+        assert right_t.center.x == pytest.approx(0.17, abs=0.006)
+        assert right_t.center.y == pytest.approx(0.04, abs=0.006)
+        assert np.degrees(right_t.yaw_rad) == pytest.approx(125.0, abs=3.0)
+        assert not hasattr(left_t, 'normal')
     finally:
         node.close()
 
@@ -455,9 +484,10 @@ def test_gui_keypress_triggers_capture_and_d435i_launch_args(monkeypatch, tmp_pa
     from vision.types import Detection
     arm_mod = importlib.import_module('vision_depth.rgbd_arm_node')
 
+    info20, c_msg20, d_msg20, box_l20, _ = _make_d435i_overhead_frame(20)
     monkeypatch.setattr(
         arm_mod, 'checked_detector',
-        lambda *args, **kwargs: (NS(detect=lambda img: [Detection((50, 40, 110, 100), 'top', 1, 0.9)]), {'stub': True}),
+        lambda *args, **kwargs: (NS(detect=lambda img: [Detection(box_l20, 'top', 1, 0.9)]), {'stub': True}),
     )
     orig_declare = sys.modules['rclpy.node'].Node.declare_parameter
 
@@ -483,21 +513,19 @@ def test_gui_keypress_triggers_capture_and_d435i_launch_args(monkeypatch, tmp_pa
 
     def factory():
         node = arm_mod.RgbdArmNode()
-        info, c_msg, d_msg = _make_d435i_overhead_frame(20)
-        node.subs['/camera/color/camera_info'].cb(info)
-        node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info)
-        node.subs['/camera/color/image_raw'].cb(c_msg)
-        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d_msg)
+        node.subs['/camera/color/camera_info'].cb(info20)
+        node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info20)
+        node.subs['/camera/color/image_raw'].cb(c_msg20)
+        node.subs['/camera/aligned_depth_to_color/image_raw'].cb(d_msg20)
         node_holder.append(node)
         return node
 
     def fake_wait_key(_delay):
         k = next(keys)
         if k == ord('q') and not triggered_feed['done']:
-            # 在按下 c 后注入新帧让 Trigger 服务完成
             node = node_holder[0]
             for sec in (21, 22):
-                _, cm, dm = _make_d435i_overhead_frame(sec)
+                _, cm, dm, _, _ = _make_d435i_overhead_frame(sec)
                 node.subs['/camera/color/image_raw'].cb(cm)
                 node.subs['/camera/aligned_depth_to_color/image_raw'].cb(dm)
             deadline = time.monotonic() + 2.0
@@ -590,8 +618,8 @@ def test_gui_keypress_triggers_capture_and_d435i_launch_args(monkeypatch, tmp_pa
     assert nodes[0]['parameters'][1] == {'headless': True, 'start_continuous': False, 'burst_frames': 7}
 
 
-def test_rgbd_arm_node_suppresses_nested_boxes_and_same_side_split(monkeypatch, tmp_path):
-    """验证节点默认 conf=0.55，嵌套重框不分裂为双槽，且同侧双正 X 绝不强拆左右。"""
+def test_rgbd_arm_node_suppresses_nested_boxes_and_keeps_same_side_targets(monkeypatch, tmp_path):
+    """验证节点嵌套重框去重，且同侧多个不同地面目标均保留在 targets[] 并附带 yaw_rad。"""
     if importlib.util.find_spec('rclpy') is not None:
         pytest.skip('real rclpy installed; covered by ROS environment')
     Trigger, _ = _install_arm_ros_stubs(monkeypatch)
@@ -602,15 +630,22 @@ def test_rgbd_arm_node_suppresses_nested_boxes_and_same_side_split(monkeypatch, 
     from vision.types import Detection
     arm_mod = importlib.import_module('vision_depth.rgbd_arm_node')
 
+    w, h = 320, 240
+    color = np.full((h, w, 3), 120, dtype=np.uint8)
+    depth = np.full((h, w), 1400, dtype=np.uint16)
+    b_right_1 = _draw_rot_ground_cube(depth, color, 300.0, 300.0, 160.0, 120.0,
+                                      (120.0, -40.0), 200.0, 1200.0, 22.0, split_color=True)
+    b_right_2 = _draw_rot_ground_cube(depth, color, 300.0, 300.0, 160.0, 120.0,
+                                      (380.0, 50.0), 200.0, 1200.0, -14.0, split_color=False)
+
     class StubDetector:
         def detect(self, image):
             return [
-                # 右侧嵌套重框（应被包含度抑制合并成 1 个，仅出 right_top）
-                Detection((180, 40, 240, 100), 'block', 0, 0.85),
-                Detection((186, 60, 234, 96), 'top', 1, 0.62),
-                # 右侧另一个正 X 目标（同侧两个地面块只能留 1 个，left_block 必须 invalid）
-                Detection((200, 130, 250, 180), 'top', 1, 0.90),
-                Detection((255, 135, 298, 178), 'block', 0, 0.70),
+                # 嵌套重框应被抑制合并为 1 个
+                Detection(b_right_1, 'block', 0, 0.85),
+                Detection((b_right_1[0] + 4, b_right_1[1] + 4, b_right_1[2] - 4, b_right_1[3] - 4), 'top', 1, 0.62),
+                # 右侧第二个物块也应保留
+                Detection(b_right_2, 'top', 1, 0.90),
             ]
 
     monkeypatch.setattr(
@@ -633,18 +668,7 @@ def test_rgbd_arm_node_suppresses_nested_boxes_and_same_side_split(monkeypatch, 
     node = arm_mod.RgbdArmNode()
     try:
         assert node.config['conf'] == pytest.approx(0.55)
-        w, h = 320, 240
-        color = np.full((h, w, 3), 120, dtype=np.uint8)
-        depth = np.full((h, w), 1600, dtype=np.uint16)
-        depth[40:100, 180:240] = 1050
-        color[40:100, 180:240] = (0, 0, 220)
-        depth[130:180, 200:250] = 1400
-        color[130:180, 200:225] = (0, 0, 220)
-        color[130:180, 225:250] = (220, 0, 0)
-        depth[135:178, 255:298] = 1400
-        color[135:178, 255:298] = (220, 0, 0)
-
-        info, c0, d0 = _make_d435i_overhead_frame(19)
+        info, c0, d0, _, _ = _make_d435i_overhead_frame(19)
         node.subs['/camera/color/camera_info'].cb(info)
         node.subs['/camera/aligned_depth_to_color/camera_info'].cb(info)
         node.subs['/camera/color/image_raw'].cb(c0)
@@ -680,9 +704,11 @@ def test_rgbd_arm_node_suppresses_nested_boxes_and_same_side_split(monkeypatch, 
         msgs = node.pubs['/rgbd_arm/targets'].messages
         assert len(msgs) == 1
         msg = msgs[0]
-        assert msg.timestamp_ns == 20_000_000_000
-        assert msg.left_top_valid is False and msg.right_top_valid is True
-        assert msg.left_block_valid is False and msg.right_block_valid is True
-        assert msg.right_block_state == 3
+        assert msg.header.stamp.sec == 20
+        assert len(msg.targets) == 2
+        assert msg.targets[0].state == 3
+        assert np.degrees(msg.targets[0].yaw_rad) == pytest.approx(22.0, abs=3.0)
+        assert msg.targets[1].state == 1
+        assert np.degrees(msg.targets[1].yaw_rad) == pytest.approx(-14.0, abs=3.0)
     finally:
         node.close()
