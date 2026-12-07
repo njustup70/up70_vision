@@ -8,13 +8,14 @@ rgbd_arm_node:
     depth_info_topic: /camera/aligned_depth_to_color/camera_info
     output_topic: /rgbd_arm/targets
     marker_topic: /rgbd_arm/markers
-    weights: knowledge/models/yolov8n_mix4.onnx
+    weights: knowledge/models/yolov8n_arm_top_obb.onnx
+    model_type: obb
     imgsz: 640
     conf: 0.55
     iou: 0.45
     max_detections: 32
     target_classes: [-1]
-    class_names: ['']
+    class_names: ['top']
     arm_config_file: configs/arm_vision.yaml
     sync_tolerance_ms: 15.0
     sync_wait_ms: 60.0

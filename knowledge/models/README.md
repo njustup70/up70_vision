@@ -3,13 +3,14 @@
 这个目录放**模型文件**，内容全部被 `.gitignore` 忽略（`*.onnx` / `*.pt`），
 所以仓库里只有这份说明，克隆下来是空的。
 
-## 当前模型（2026-11-01）
+## 当前模型（2026-12-07）
 
 权重都不进 Git；换机器要单独拷 **`.onnx` + 同名 `.names.json`**，并记录 SHA-256。
 
 | 模型 | 用途 | 说明 |
 |---|---|---|
 | `yolov8n_mix4.onnx` | RGB-D 侧面查看器默认 | 类别 `0=block`、`1=top`，640；**文件名是历史槽位名**，当前内容为 v9clean（2026-11-29 替换），接口经离线校验、真机效果待复核，不要假设与旧 mix4 等价 |
+| `yolov8n_arm_top_obb.onnx` | **俯视机械臂默认（OBB）** | 单类 `0=top` 的旋转框权重，640；2026-12-07 用 01 标注素材（433 框）微调，val mAP50 0.995；检测器 `model_type: obb` |
 | `yolov8n_v4.onnx` | **2D 当前最好** | 在 mix4 基础上加 g7 新场次；v3 test mAP50 0.905 / P0.937 / R0.825；接 RGB-D 前需和深度侧联调 |
 | `yolov8n_v3_aug2.onnx` | 2D 回退 | 90° 增广版，mAP50 0.891 |
 | `yolov8n_mix2.onnx` | 历史对照 | 只在复现旧结果时用 |
@@ -20,6 +21,8 @@
 ```text
 ca1cf4ca9b934290cc176f318b237a9c1eeb11b5fd79b98e4d4e2f687ff45911  yolov8n_mix4.onnx
 81b473df621397bd67d4e2fe880dd0234d43cd42cc84443f4ddc873caee3621c  yolov8n_mix4.names.json
+4f81ad4fea8da8277cdf6865c1fd486c9f0821d33e89a637c6691a6c41c29925  yolov8n_arm_top_obb.onnx
+d7b9ccd20afd262ba3dd80dbe429d2d92f3ffd87d619aa1ea59be83d20c60bc1  yolov8n_arm_top_obb.names.json
 fc3e423d32d307e91d626a079874302b499c6d15066cee62a81df3a1855a5410  yolov8n_v4.onnx
 81b473df621397bd67d4e2fe880dd0234d43cd42cc84443f4ddc873caee3621c  yolov8n_v4.names.json
 ```

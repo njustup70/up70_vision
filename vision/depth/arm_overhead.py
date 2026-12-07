@@ -325,6 +325,7 @@ def merge_burst_detections(
                     "scores": [float(det["score"])],
                     "classes": [(int(det["class_id"]), str(det["class_name"]))],
                     "frames": {frame_idx},
+                    "obb": det.get("obb_xyxyxyxy"),
                 })
                 used_clusters.add(len(clusters) - 1)
             else:
@@ -347,12 +348,15 @@ def merge_burst_detections(
         for pair in c["classes"]:
             class_counts[pair] = class_counts.get(pair, 0) + 1
         best_cls = max(class_counts.items(), key=lambda kv: kv[1])[0]
-        merged.append({
+        row = {
             "bbox_xyxy": med_box,
             "class_id": best_cls[0],
             "class_name": best_cls[1],
             "score": float(np.median(c["scores"])),
-        })
+        }
+        if c.get("obb") is not None:
+            row["obb_xyxyxyxy"] = c["obb"]
+        merged.append(row)
     return suppress_overhead_overlaps(
         merged, iou_thresh=suppress_iou_thresh, contain_thresh=contain_thresh
     )
@@ -1229,12 +1233,22 @@ def measure_overhead_top(
     ground_plane: GroundPlane | None = None,
     params: OverheadParams | None = None,
     seed_mask: np.ndarray | None = None,
+    roi_polygon: Sequence[Sequence[float]] | None = None,
 ) -> tuple[dict, np.ndarray]:
     """提取俯视框内最上方水平平面的 3D 几何中心、固定正方形 L-Shape 偏航角与掩码。"""
     params = params or OverheadParams()
     params.validate()
     h, w = depth_mm.shape
     x1, y1, x2, y2 = (int(v) for v in box)
+    poly_pts = None
+    if roi_polygon is not None:
+        arr = np.asarray(roi_polygon, dtype=np.float64).reshape(-1, 2)
+        if arr.shape[0] >= 3:
+            poly_pts = arr
+            x1 = max(0, int(np.floor(arr[:, 0].min())))
+            y1 = max(0, int(np.floor(arr[:, 1].min())))
+            x2 = min(w, int(np.ceil(arr[:, 0].max())))
+            y2 = min(h, int(np.ceil(arr[:, 1].max())))
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(w, x2), min(h, y2)
     empty_mask = np.zeros((h, w), dtype=np.uint8)
@@ -1242,7 +1256,12 @@ def measure_overhead_top(
         return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
 
     roi_valid = np.zeros((h, w), dtype=bool)
-    roi_valid[y1:y2, x1:x2] = True
+    if poly_pts is not None:
+        poly_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(poly_mask, [np.round(poly_pts).astype(np.int32)], 255)
+        roi_valid |= poly_mask > 0
+    else:
+        roi_valid[y1:y2, x1:x2] = True
     roi_valid &= (depth_mm > 0)
     if valid_mask is not None:
         roi_valid &= np.asarray(valid_mask, dtype=bool)

@@ -30,7 +30,7 @@ from vision.depth.arm_overhead import (
 )
 from vision.depth.rgbd import RgbdRectifier
 from vision.depth.surface import draw_detection_label, draw_review_box
-from vision.yolo import YoloDetector
+from vision.yolo import YoloDetector, YoloObbDetector
 from vision.yolo.color_check import judge_overhead_layout
 from vision.yolo.pipeline import ColorConfig
 
@@ -41,12 +41,17 @@ _ACTIVE_MASK_COLOR = (0, 255, 255)   # BGR 黄色：合格物块顶面内点
 _BLOCKED_MASK_COLOR = (0, 100, 255)  # BGR 橙红：不可吸/受阻物块顶面
 
 
-def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
+def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections,
+                     model_type='detect'):
     """预热并核对支持的 ONNX 输出，缺模型/类名/不匹配维度均明确失败。"""
     path = Path(weights).expanduser()
     if not path.is_file():
         raise ValueError(f'model not found: {path}')
-    detector = YoloDetector(
+    task = str(model_type or 'detect').strip().lower()
+    if task not in ('detect', 'obb'):
+        raise ValueError(f'model_type must be detect/obb, got {model_type!r}')
+    detector_cls = YoloObbDetector if task == 'obb' else YoloDetector
+    detector = detector_cls(
         str(path), imgsz=imgsz, conf=conf, iou=iou,
         classes=classes, class_names=names, max_detections=max_detections,
     )
@@ -55,10 +60,12 @@ def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
     if not class_map or sorted(class_map) != list(range(len(class_map))):
         raise ValueError('provide complete class_names or compatible model class metadata')
     shape = tuple(detector._net.forward().shape)
-    channels = 4 + len(class_map)
+    channels = (5 if task == 'obb' else 4) + len(class_map)
     candidates = sum((imgsz // stride) ** 2 for stride in (8, 16, 32))
     if shape not in ((1, channels, candidates), (1, candidates, channels)):
-        raise ValueError(f'unsupported ONNX output {shape}; require dense 4+nc, N={candidates}')
+        raise ValueError(
+            f'unsupported ONNX output {shape}; require dense '
+            f'{"4+nc+angle" if task == "obb" else "4+nc"}, N={candidates}')
     if classes and any(c not in class_map for c in classes):
         raise ValueError('requested class id absent from model')
     metadata = {
@@ -66,7 +73,9 @@ def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
         'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
         'imgsz': imgsz, 'conf': conf, 'iou': iou, 'classes': classes,
         'class_names': class_map, 'output_shape': shape,
-        'output_layout': 'dense_yolo_4_plus_nc_strides_8_16_32', 'backend': 'opencv_cpu',
+        'output_layout': ('dense_yolo_obb_4_plus_nc_plus_angle_strides_8_16_32'
+                          if task == 'obb' else 'dense_yolo_4_plus_nc_strides_8_16_32'),
+        'model_type': task, 'backend': 'opencv_cpu',
     }
     return detector, metadata
 
@@ -246,6 +255,8 @@ class ArmPipeline:
                         'class_name': str(d.class_name),
                         'score': float(d.score),
                         'proposal_source': 'yolo',
+                        'obb_xyxyxyxy': (list(getattr(d, 'obb_xyxyxyxy', None) or [])
+                                         or None),
                     }
                     for d in dets
                 ])
@@ -297,6 +308,7 @@ class ArmPipeline:
                 ground_plane,
                 self.params,
                 seed_mask=det.get('seed_mask'),
+                roi_polygon=det.get('obb_xyxyxyxy'),
             )
             clearance = None
             mask_arg = None
@@ -345,6 +357,7 @@ class ArmPipeline:
             obj_entry = {
                 **meas,
                 'bbox_xyxy': det['bbox_xyxy'],
+                'obb_xyxyxyxy': det.get('obb_xyxyxyxy'),
                 'class_id': det['class_id'],
                 'class_name': det['class_name'],
                 'score': det['score'],
@@ -456,10 +469,18 @@ def render_arm_result(
             'class_name': label_cls,
             'score': obj['score'],
         }
-        draw_review_box(image, obj['bbox_xyxy'])
+        obb = obj.get('obb_xyxyxyxy')
+        if obb:
+            poly = np.asarray(obb, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(image, [poly], True, (0, 255, 0), 3)
+            if depth_image is not None:
+                cv2.polylines(depth_image, [poly], True, (0, 255, 0), 3)
+        else:
+            draw_review_box(image, obj['bbox_xyxy'])
+            if depth_image is not None:
+                draw_review_box(depth_image, obj['bbox_xyxy'])
         draw_detection_label(image, det_info, idx)
         if depth_image is not None:
-            draw_review_box(depth_image, obj['bbox_xyxy'])
             draw_detection_label(depth_image, det_info, idx)
         if active and obj.get('center_px') is not None:
             pt = tuple(round(v) for v in obj['center_px'])

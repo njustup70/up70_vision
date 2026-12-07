@@ -55,7 +55,8 @@ class RgbdArmNode(Node):
             'depth_info_topic': '/camera/aligned_depth_to_color/camera_info',
             'output_topic': '/rgbd_arm/targets',
             'marker_topic': '/rgbd_arm/markers',
-            'weights': 'knowledge/models/yolov8n_mix4.onnx',
+            'weights': 'knowledge/models/yolov8n_arm_top_obb.onnx',
+            'model_type': 'obb',
             'imgsz': 640,
             'conf': 0.55,
             'iou': 0.45,
@@ -98,7 +99,8 @@ class RgbdArmNode(Node):
             if names == ['']:
                 names = []
             detector, self.model = checked_detector(
-                weights_str, c['imgsz'], c['conf'], c['iou'], classes, names, c['max_detections']
+                weights_str, c['imgsz'], c['conf'], c['iou'], classes, names,
+                c['max_detections'], model_type=c.get('model_type', 'detect'),
             )
         self.arm_config = {
             'file': str(Path(c['arm_config_file']).expanduser().resolve()),

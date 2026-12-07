@@ -300,6 +300,102 @@ class YoloDetector:
                                   classes=self.classes, max_detections=self.max_detections)
 
 
+def _obb_corners(cx, cy, bw, bh, angle_rad):
+    """(cx, cy, w, h, 弧度角) -> 4x2 角点（顺时针，仍是 letterbox 坐标）。"""
+    cos, sin = float(np.cos(angle_rad)), float(np.sin(angle_rad))
+    dw, dh = float(bw) / 2.0, float(bh) / 2.0
+    return np.array([
+        [cx - dw * cos + dh * sin, cy - dw * sin - dh * cos],
+        [cx + dw * cos + dh * sin, cy + dw * sin - dh * cos],
+        [cx + dw * cos - dh * sin, cy + dw * sin + dh * cos],
+        [cx - dw * cos - dh * sin, cy - dw * sin + dh * cos],
+    ], dtype=np.float64)
+
+
+def decode_obb_predictions(raw: np.ndarray, conf_threshold: float, iou_threshold: float,
+                           scale: float, pad_x: float, pad_y: float,
+                           image_size: tuple[int, int],
+                           names: dict[int, str] | None = None,
+                           classes: Iterable[int] | None = None,
+                           max_detections: int = 32) -> list[Detection]:
+    """把 OBB ONNX 输出解码成带四角的 `Detection` 列表（纯函数，便于单测）。
+
+    输出布局与 ultralytics 的 OBB 头一致：`(1, 4+nc+1, N)`。
+    前 4 个是 `cx, cy, w, h`（letterbox 像素坐标），接着 nc 个类别分数，
+    最后 1 个是弧度角；旋转 NMS 用 `cv2.dnn.NMSBoxesRotated`。
+    """
+    pred = np.asarray(raw, dtype=np.float32)
+    if pred.ndim != 3 or pred.shape[0] != 1:
+        raise ValueError(f"模型输出应为 (1, C, N) 或 (1, N, C)，收到 {pred.shape}")
+    pred = pred[0]
+    if pred.shape[0] < pred.shape[1]:
+        pred = pred.T
+    if pred.shape[1] < 6:
+        raise ValueError(f"OBB 输出至少要有 4 个框参数 + 1 个类别 + 1 个角度，收到 {pred.shape}")
+    boxes = pred[:, :4]
+    class_scores = pred[:, 4:-1]
+    angles = pred[:, -1]
+    class_ids = np.argmax(class_scores, axis=1)
+    scores = class_scores[np.arange(class_scores.shape[0]), class_ids]
+
+    keep = scores >= float(conf_threshold)
+    allowed = None if classes is None else {int(c) for c in classes}
+    if allowed:
+        keep &= np.isin(class_ids, list(allowed))
+    if not np.any(keep):
+        return []
+
+    boxes = boxes[keep]
+    scores = scores[keep]
+    class_ids = class_ids[keep]
+    angles = angles[keep]
+    cx, cy, bw, bh = boxes.T
+    rot = [((float(cx[i]), float(cy[i])), (float(bw[i]), float(bh[i])),
+            float(np.degrees(angles[i]))) for i in range(len(cx))]
+    kept = cv2.dnn.NMSBoxesRotated(rot, [float(s) for s in scores],
+                                   float(conf_threshold), float(iou_threshold))
+    kept = np.asarray(kept).reshape(-1)[:max(0, int(max_detections))]
+    width, height = image_size
+    results: list[Detection] = []
+    for idx in kept:
+        pts = _obb_corners(cx[idx], cy[idx], bw[idx], bh[idx], angles[idx])
+        pts[:, 0] = np.clip((pts[:, 0] - pad_x) / scale, 0, width)
+        pts[:, 1] = np.clip((pts[:, 1] - pad_y) / scale, 0, height)
+        x1, y1 = float(pts[:, 0].min()), float(pts[:, 1].min())
+        x2, y2 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        if x2 <= x1 or y2 <= y1:
+            continue
+        cls = int(class_ids[idx])
+        results.append(Detection(
+            bbox_xyxy=(x1, y1, x2, y2),
+            class_name=(names or {}).get(cls, str(cls)),
+            class_id=cls,
+            score=float(scores[idx]),
+            obb_xyxyxyxy=tuple((float(px), float(py)) for px, py in pts),
+        ))
+    return results
+
+
+class YoloObbDetector(YoloDetector):
+    """OBB 权重 + `cv2.dnn` 的检测器；接口与 `YoloDetector` 相同，额外带四角。"""
+
+    name = "yolo-obb"
+
+    def detect(self, image_bgr: np.ndarray) -> list:
+        if image_bgr is None or getattr(image_bgr, "ndim", 0) != 3 or image_bgr.shape[2] != 3:
+            shape = None if image_bgr is None else getattr(image_bgr, "shape", None)
+            raise ValueError(f"image_bgr 必须是 HxWx3 的 BGR 图，收到 {shape}")
+        self._ensure_loaded()
+        canvas, scale, pad_x, pad_y = letterbox(image_bgr, self.imgsz)
+        raw = self._forward(canvas)
+        height, width = image_bgr.shape[:2]
+        names = ({i: n for i, n in enumerate(self.class_names)}
+                 if self.class_names else self._names)
+        return decode_obb_predictions(raw, self.conf, self.iou, scale, pad_x, pad_y,
+                                      (width, height), names=names,
+                                      classes=self.classes, max_detections=self.max_detections)
+
+
 def _preload_cuda_libs() -> list[str]:
     """把 pip 装的 CUDA 运行库（`nvidia-*-cu12`）预加载进进程。
 
