@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from vision.depth import Intrinsics
-from vision.types import Frame
+from vision.types import Detection, Frame
 from vision.yolo.pipeline import ColorConfig, process_frame
 from .image_decode import image_array as decode_image
 
@@ -25,6 +25,55 @@ from vision.depth.surface import PlaneParams, measure_planes, draw_detection_lab
 # BGR：选中面黄色，其余候选按当前帧内序号着色；编号不是跨帧跟踪 ID。
 _PLANE_COLORS = ((255, 160, 0), (255, 80, 180), (180, 180, 255))
 _SELECTED_COLOR = (0, 255, 255)
+
+
+
+def _merge_stacked_boxes(detections):
+    """把被颜色分界拆成上下两半的同一个物体合并回一个框。
+
+    只合并同类别、宽度接近、水平居中对齐且上下紧贴的框；
+    左右并排的两个物体不会触发。
+    """
+    dets = list(detections)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(dets)):
+            for j in range(i + 1, len(dets)):
+                a, b = dets[i], dets[j]
+                if a.class_name != b.class_name:
+                    continue
+                ax1, ay1, ax2, ay2 = a.bbox_xyxy
+                bx1, by1, bx2, by2 = b.bbox_xyxy
+                wa, wb = ax2 - ax1, bx2 - bx1
+                ha, hb = ay2 - ay1, by2 - by1
+                if min(wa, wb, ha, hb) <= 0:
+                    continue
+                if abs(wa - wb) / max(wa, wb) > 0.25:
+                    continue
+                if abs((ax1 + ax2) - (bx1 + bx2)) > 0.30 * max(wa, wb):
+                    continue
+                gap = max(0.0, max(ay1, by1) - min(ay2, by2))
+                if gap > 0.15 * min(ha, hb):
+                    continue
+                nx1, ny1 = min(ax1, bx1), min(ay1, by1)
+                nx2, ny2 = max(ax2, bx2), max(ay2, by2)
+                merged_area = (nx2 - nx1) * (ny2 - ny1)
+                if merged_area > 1.35 * (wa * ha + wb * hb):
+                    continue
+                dets[i] = Detection(
+                    bbox_xyxy=[int(nx1), int(ny1), int(nx2), int(ny2)],
+                    class_name=a.class_name, class_id=a.class_id,
+                    score=max(a.score, b.score), color=a.color,
+                    color_ratio=max(a.color_ratio, b.color_ratio),
+                    valid_pixels=a.valid_pixels + b.valid_pixels,
+                )
+                dets.pop(j)
+                changed = True
+                break
+            if changed:
+                break
+    return dets
 
 
 class SidePipeline:
@@ -61,6 +110,7 @@ class SidePipeline:
         detections = (self.detector.detect(image) if self.thresholds is None else
                       process_frame(Frame(image, source='rgbd'), self.detector,
                                     self.thresholds, self.color_cfg).detections)
+        detections = _merge_stacked_boxes(detections)
         t2 = time.monotonic()
         h, w = depth.shape
         k = Intrinsics.from_camera_info(di['k'], w, h)
@@ -83,6 +133,9 @@ class SidePipeline:
                     if not np.isfinite([x, y, z]).all() or z <= 0:
                         raise ValueError('invalid centroid')
                     row['centroid_px'] = [k.fx*x/z+k.cx, k.fy*y/z+k.cy]
+                    h_px = max(1.0, float(box[3] - box[1]))
+                    row['height_mm_est'] = float(h_px * z / k.fy)
+                    row['physical_class'] = 'block' if row['height_mm_est'] > 275.0 else 'top'
             except (ValueError, np.linalg.LinAlgError) as exc:
                 row.update(status='INVALID_BOX', reason=str(exc), centroid_px=None)
             observations.append(row)
@@ -111,6 +164,53 @@ def colorize_depth(depth, max_mm=2000):
     return colored
 
 
+def _draw_distance_and_normal(image, depth_image, row, k_values):
+    """在彩色/深度两栏画选中平面的法向箭头与到相机的距离。"""
+    m = row.get('measurement') or {}
+    sel = m.get('selected_index')
+    cands = m.get('candidates') or []
+    if sel is None or not (0 <= sel < len(cands)):
+        return
+    c = cands[sel]
+    p0 = np.asarray(c.get('centroid_mm', []), dtype=float)
+    n = np.asarray(c.get('normal', []), dtype=float)
+    if p0.shape != (3,) or n.shape != (3,) or p0[2] <= 1e-6:
+        return
+    K = np.asarray(k_values, dtype=float).reshape(3, 3)
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    base = (int(round(fx * p0[0] / p0[2] + cx)), int(round(fy * p0[1] / p0[2] + cy)))
+    p1 = p0 + n * 120.0
+    if p1[2] <= 1e-6:
+        return
+    tip_px = (fx * p1[0] / p1[2] + cx, fy * p1[1] / p1[2] + cy)
+    dx, dy = tip_px[0] - base[0], tip_px[1] - base[1]
+    if float(np.hypot(dx, dy)) < 6.0:
+        du = fx * (n[0] / p0[2] - p0[0] * n[2] / p0[2] ** 2)
+        dv = fy * (n[1] / p0[2] - p0[1] * n[2] / p0[2] ** 2)
+        norm = float(np.hypot(du, dv))
+        if norm < 1e-6:
+            for canvas in (image, depth_image):
+                if canvas is not None:
+                    cv2.circle(canvas, base, 5, (0, 255, 255), 2)
+            cv2.putText(image, 'n||view', (base[0] + 10, base[1] - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+            return
+        tip = (int(round(base[0] + du / norm * 46.0)), int(round(base[1] + dv / norm * 46.0)))
+    else:
+        tip = (int(round(tip_px[0])), int(round(tip_px[1])))
+    dist_m = float(np.linalg.norm(p0)) / 1000.0
+    z_m = float(p0[2]) / 1000.0
+    txt = f'd={dist_m:.2f}m Z={z_m:.2f}m'
+    org = (int(base[0] + 10), int(base[1] + 16))
+    for canvas in (image, depth_image):
+        if canvas is None:
+            continue
+        cv2.arrowedLine(canvas, base, tip, (0, 255, 255), 2, tipLength=0.35)
+        cv2.circle(canvas, base, 3, (0, 255, 255), -1)
+        cv2.putText(canvas, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(canvas, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+
+
 def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visible=True, enabled=True):
     """返回图像及 stale 标志；过期图上不绘制任何框、平面、中心或坐标。"""
     age = max(0., (now-result['received'])*1000)
@@ -132,11 +232,14 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
                     image[mask > 0] = (image[mask > 0].astype(float)*0.65+
                                        np.array(color)*0.35).astype(np.uint8)
             detection = row['detection']
+            label_det = dict(detection)
+            if row.get('physical_class'):
+                label_det['class_name'] = row['physical_class']
             draw_review_box(image, detection['bbox_xyxy'])
-            draw_detection_label(image, detection, index)
+            draw_detection_label(image, label_det, index)
             if depth_image is not None:
                 draw_review_box(depth_image, detection['bbox_xyxy'])
-                draw_detection_label(depth_image, detection, index)
+                draw_detection_label(depth_image, label_det, index)
             if row['centroid_px'] is not None:
                 point = tuple(round(v) for v in row['centroid_px'])
                 for color, size, thick in [((0, 0, 0), 25, 7), ((255, 255, 255), 23, 5),
@@ -144,6 +247,8 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
                     cv2.drawMarker(image, point, color, cv2.MARKER_CROSS, size, thick)
                     if depth_image is not None:
                         cv2.drawMarker(depth_image, point, color, cv2.MARKER_CROSS, size, thick)
+                if row['status'] == 'CANDIDATE' and result.get('di', {}).get('k'):
+                    _draw_distance_and_normal(image, depth_image, row, result['di']['k'])
     if depth_image is not None:
         cv2.rectangle(depth_image, (0, 0), (depth_image.shape[1]-1, 24), (0, 0, 0), -1)
         caption = 'DEPTH | BLACK=INVALID BLUE=NEAR RED=FAR | 0-2000mm SAT'
@@ -151,7 +256,7 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
             caption = 'STALE | ' + caption
         cv2.putText(depth_image, caption, (8, 17), cv2.FONT_HERSHEY_SIMPLEX,
                     0.48, (255, 255, 255), 1, cv2.LINE_AA)
-    sizes = [120 + 24 * len((row['measurement'] or {}).get('candidates', []))
+    sizes = [144 + 24 * len((row['measurement'] or {}).get('candidates', []))
              for row in observations]
     height = max(image.shape[0], 270+(0 if stale else sum(sizes)))
     panel = np.full((height, 510, 3), 28, np.uint8)
@@ -179,13 +284,21 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
         for index, row in enumerate(observations):
             d = row['detection']
             _text(panel, f"{index}: {d['class_name']} {d['score']:.2f} | {row['status']}", y)
-            _text(panel, f"ClassID={d['class_id']} Color={d.get('color') or 'unknown'}", y+72)
+            h_est = row.get('height_mm_est')
+            h_txt = f" h~{h_est:.0f}mm->{row['physical_class']}" if h_est is not None else ''
+            _text(panel, f"ClassID={d['class_id']} Color={d.get('color') or 'unknown'}{h_txt}", y+72)
             m = row['measurement']
             if row['centroid_px'] is not None:
                 c = m['candidates'][m['selected_index']]
                 x, yy, z = c['centroid_mm']
                 _text(panel, f'CENTROID X={x:.1f} Y={yy:.1f} Z={z:.1f}', y+24, (255, 150, 255))
                 _text(panel, f"RMS={c['residual_rms_mm']:.2f} mm VALID={m['valid_depth_ratio']:.1%}", y+48)
+                nx, ny, nz = c['normal']
+                yaw = float(np.degrees(np.arctan2(nx, abs(nz))))
+                pitch = float(np.degrees(np.arctan2(ny, abs(nz))))
+                tilt = float(np.degrees(np.arccos(min(1.0, abs(nz)))))
+                _text(panel, f'n=({nx:+.2f},{ny:+.2f},{nz:+.2f}) yaw={yaw:+.1f} pitch={pitch:+.1f} tilt={tilt:.1f}',
+                      y+96, (150, 230, 255))
             elif m:
                 _text(panel, f"Planes={len(m['candidates'])} VALID={m['valid_depth_ratio']:.1%}", y+24)
                 _text(panel, row['reason'][:60], y+48, (0, 180, 255))
@@ -195,7 +308,7 @@ def render_result(result, now, stats, overlay=True, max_age_ms=500, depth_visibl
                 for plane, candidate in enumerate(m['candidates']):
                     label = 'SELECTED' if plane == m['selected_index'] else 'OTHER'
                     color = _SELECTED_COLOR if plane == m['selected_index'] else _PLANE_COLORS[plane % len(_PLANE_COLORS)]
-                    _text(panel, f"P{plane} {label} support={candidate['inlier_ratio']:.1%} core={candidate['core_coverage']:.1%}", y+96+24*plane, color)
+                    _text(panel, f"P{plane} {label} support={candidate['inlier_ratio']:.1%} core={candidate['core_coverage']:.1%}", y+120+24*plane, color)
             y += sizes[index]
     depth_width = depth_image.shape[1] if depth_image is not None else 0
     canvas = np.zeros((height, image.shape[1]+depth_width+panel.shape[1], 3), np.uint8)

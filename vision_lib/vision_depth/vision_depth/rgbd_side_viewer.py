@@ -70,7 +70,7 @@ class RgbdSideViewer(Node):
         super().__init__('rgbd_side_viewer')
         defaults = {'color_topic': '/camera/color/image_raw', 'depth_topic': '/camera/depth/image_raw',
                     'color_info_topic': '/camera/color/camera_info', 'depth_info_topic': '/camera/depth/camera_info',
-                    'weights': 'models/yolov8n_mix4.onnx', 'imgsz': 640, 'conf': 0.45,
+                    'weights': 'models/yolov8n_v9clean.onnx', 'imgsz': 640, 'conf': 0.45,
                     'iou': 0.45, 'max_detections': 32, 'target_classes': [-1], 'class_names': [''],
                     'color_thresholds_file': 'configs/color_thresholds.yaml',
                     'aligned_depth': True, 'depth_unit': 'mm', 'sync_tolerance_ms': 10.0,
