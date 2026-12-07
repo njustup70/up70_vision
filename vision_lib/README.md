@@ -18,8 +18,8 @@ configs/
   color_thresholds.yaml
 models/
   SHA256SUMS                         # 权重哈希校验清单
-  yolov8n_geminiarm_v3_v4ft.onnx     # 已随交接分支直接附带
-  yolov8n_geminiarm_v3_v4ft.names.json
+  yolov8n_arm_top_obb.onnx           # 已随交接分支直接附带（单类 top 旋转框）
+  yolov8n_arm_top_obb.names.json
 arm_demo/
   arm_client_example.py
 ```
@@ -81,7 +81,7 @@ ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
 1. **调试窗口按键触发（本地测试最快）**：
    - **`Space` / `C`**：通过 `/rgbd_arm/capture` 触发一次拍照（清空旧帧，连拍 5 帧融合计算并发布一次话题）
    - **`P`**：切换 `/rgbd_arm/set_continuous` 连续预览模式
-   - **`D`**：开关深度图 | **`M`**：开关上表面掩码 | **`S`**：保存快照 | **`Q` / `Esc`**：退出
+   - **`D`**：开关深度图 | **`M`**：开关上表面掩码 | **`G`**：开关 3D 拟合框/采样框 | **`S`**：保存快照 | **`Q` / `Esc`**：退出
 2. **命令行 Trigger 服务触发**（另开终端调试前请先对齐通信域 `ROS_DOMAIN_ID=74`）：
    ```bash
    export ROS_DOMAIN_ID=74

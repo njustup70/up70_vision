@@ -26,7 +26,7 @@ overhead:
 
   # 相机到地面的兜底标称距离（m）与标称地面法向（光学系：X右、Y下、Z前）。
   # nominal_ground_z_m 为 0.0 表示优先使用背景最远层 RANSAC 拟合。
-  nominal_ground_z_m: 0.0
+  nominal_ground_z_m: 0.56
   nominal_ground_normal: [0.0, 0.0, -1.0]
   ground_band_mm: 90.0
   max_object_z_m: 2.0

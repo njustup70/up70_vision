@@ -24,29 +24,32 @@ from vision.depth.arm_overhead import (
     fold_square_yaw,
     measure_overhead_top,
     merge_burst_detections,
+    project_plane_square_px,
     propose_depth_candidates,
     resolve_directed_yaw,
     temporal_median_depth,
 )
 from vision.depth.rgbd import RgbdRectifier
-from vision.depth.surface import draw_detection_label, draw_review_box
-from vision.yolo import YoloDetector
+from vision.yolo import YoloDetector, YoloObbDetector
 from vision.yolo.color_check import judge_overhead_layout
 from vision.yolo.pipeline import ColorConfig
 
+from .arm_render import colorize_depth, render_arm_result
 from .color_config import load_color_config
 from .image_decode import image_array
 
-_ACTIVE_MASK_COLOR = (0, 255, 255)   # BGR 黄色：合格物块顶面内点
-_BLOCKED_MASK_COLOR = (0, 100, 255)  # BGR 橙红：不可吸/受阻物块顶面
 
-
-def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
+def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections,
+                     model_type='detect'):
     """预热并核对支持的 ONNX 输出，缺模型/类名/不匹配维度均明确失败。"""
     path = Path(weights).expanduser()
     if not path.is_file():
         raise ValueError(f'model not found: {path}')
-    detector = YoloDetector(
+    task = str(model_type or 'detect').strip().lower()
+    if task not in ('detect', 'obb'):
+        raise ValueError(f'model_type must be detect/obb, got {model_type!r}')
+    detector_cls = YoloObbDetector if task == 'obb' else YoloDetector
+    detector = detector_cls(
         str(path), imgsz=imgsz, conf=conf, iou=iou,
         classes=classes, class_names=names, max_detections=max_detections,
     )
@@ -55,10 +58,12 @@ def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
     if not class_map or sorted(class_map) != list(range(len(class_map))):
         raise ValueError('provide complete class_names or compatible model class metadata')
     shape = tuple(detector._net.forward().shape)
-    channels = 4 + len(class_map)
+    channels = (5 if task == 'obb' else 4) + len(class_map)
     candidates = sum((imgsz // stride) ** 2 for stride in (8, 16, 32))
     if shape not in ((1, channels, candidates), (1, candidates, channels)):
-        raise ValueError(f'unsupported ONNX output {shape}; require dense 4+nc, N={candidates}')
+        raise ValueError(
+            f'unsupported ONNX output {shape}; require dense '
+            f'{"4+nc+angle" if task == "obb" else "4+nc"}, N={candidates}')
     if classes and any(c not in class_map for c in classes):
         raise ValueError('requested class id absent from model')
     metadata = {
@@ -66,7 +71,9 @@ def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
         'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
         'imgsz': imgsz, 'conf': conf, 'iou': iou, 'classes': classes,
         'class_names': class_map, 'output_shape': shape,
-        'output_layout': 'dense_yolo_4_plus_nc_strides_8_16_32', 'backend': 'opencv_cpu',
+        'output_layout': ('dense_yolo_obb_4_plus_nc_plus_angle_strides_8_16_32'
+                          if task == 'obb' else 'dense_yolo_4_plus_nc_strides_8_16_32'),
+        'model_type': task, 'backend': 'opencv_cpu',
     }
     return detector, metadata
 
@@ -93,16 +100,6 @@ def info_dict(msg):
         'k': [float(v) for v in msg.k], 'd': [float(v) for v in msg.d],
         'r': [float(v) for v in msg.r], 'p': [float(v) for v in msg.p],
     }
-
-
-def colorize_depth(depth, max_mm=2000):
-    """以固定 0–2000 mm 色标显示深度；零值涂黑，超过上限的值饱和。"""
-    if depth.ndim != 2 or depth.dtype != np.uint16 or max_mm <= 0:
-        raise ValueError('depth must be uint16 mm and max_mm positive')
-    scaled = np.clip(depth.astype(np.float32) * (255.0 / max_mm), 0, 255).astype(np.uint8)
-    colored = cv2.applyColorMap(scaled, cv2.COLORMAP_JET)
-    colored[depth == 0] = 0
-    return colored
 
 
 def load_arm_config(path: str | Path) -> tuple[dict[str, int], OverheadParams, dict, ColorConfig, dict]:
@@ -246,6 +243,11 @@ class ArmPipeline:
                         'class_name': str(d.class_name),
                         'score': float(d.score),
                         'proposal_source': 'yolo',
+                        'obb_xyxyxyxy': (
+                            [list(pt) for pt in d.obb_xyxyxyxy]
+                            if getattr(d, 'obb_xyxyxyxy', None)
+                            else None
+                        ),
                     }
                     for d in dets
                 ])
@@ -297,9 +299,12 @@ class ArmPipeline:
                 ground_plane,
                 self.params,
                 seed_mask=det.get('seed_mask'),
+                roi_polygon=det.get('obb_xyxyxyxy'),
             )
+            diag_mask = meas.pop('diag_mask', None)
             clearance = None
             mask_arg = None
+            inner_square_px = None
             if meas['status'] == 'ok':
                 clearance = evaluate_suction_clearance(
                     fused_depth, k, meas, valid_mask, self.params
@@ -313,6 +318,13 @@ class ArmPipeline:
                     meas['yaw_rad'],
                     meas['nominal_size_mm'],
                     inner_scale=self.params.inner_mask_scale,
+                )
+                inner_square_px = project_plane_square_px(
+                    meas['center_mm'],
+                    meas['plane_axes'],
+                    meas['yaw_rad'],
+                    float(meas['nominal_size_mm']) * float(self.params.inner_mask_scale),
+                    k,
                 )
             if self.thresholds is not None:
                 verdict = judge_overhead_layout(
@@ -331,13 +343,19 @@ class ArmPipeline:
                 layout = verdict.layout
                 angle_deg = verdict.angle_deg
                 color_reason = verdict.reason
+                color_red_ratio = float(verdict.red_ratio)
+                color_blue_ratio = float(verdict.blue_ratio)
+                color_valid_pixels = int(verdict.valid_pixels)
             else:
                 layout = 'unknown'
                 angle_deg = None
                 color_reason = 'no_thresholds'
+                color_red_ratio = None
+                color_blue_ratio = None
+                color_valid_pixels = 0
 
             center_px = None
-            if meas['status'] == 'ok':
+            if meas.get('center_mm') is not None:
                 cx, cy, cz = meas['center_mm']
                 if cz > 0:
                     center_px = [k.fx * cx / cz + k.cx, k.fy * cy / cz + k.cy]
@@ -345,6 +363,7 @@ class ArmPipeline:
             obj_entry = {
                 **meas,
                 'bbox_xyxy': det['bbox_xyxy'],
+                'obb_xyxyxyxy': det.get('obb_xyxyxyxy'),
                 'class_id': det['class_id'],
                 'class_name': det['class_name'],
                 'score': det['score'],
@@ -352,8 +371,13 @@ class ArmPipeline:
                 'color_layout': layout,
                 'color_angle_deg': angle_deg,
                 'color_reason': color_reason,
+                'color_red_ratio': color_red_ratio,
+                'color_blue_ratio': color_blue_ratio,
+                'color_valid_pixels': color_valid_pixels,
                 'center_px': center_px,
+                'inner_square_px': inner_square_px,
                 'top_mask': top_mask,
+                'diag_mask': diag_mask,
             }
             if clearance is not None:
                 obj_entry.update(clearance)
@@ -413,133 +437,6 @@ class ArmPipeline:
         }
 
 
-def _text(canvas, line, y, color=(235, 235, 235)):
-    """在诊断区绘制 ASCII 文本。"""
-    safe = str(line).encode('ascii', errors='replace').decode('ascii')
-    cv2.putText(canvas, safe, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
-
-
-def render_arm_result(
-    result: dict,
-    stats: dict,
-    overlay: bool = True,
-    depth_visible: bool = True,
-    continuous: bool = False,
-    capturing: bool = False,
-) -> np.ndarray:
-    """渲染调试画面：校正彩图 + 深度伪彩图 + 吸盘目标偏航角与诊断面板。"""
-    image = result['image'].copy()
-    depth_image = None
-    if depth_visible:
-        if 'depth_color' not in result:
-            result['depth_color'] = colorize_depth(result['depth'])
-        depth_image = result['depth_color'].copy()
-
-    for idx, obj in enumerate(result['objects']):
-        active = obj.get('status') == 'ok' and (
-            obj.get('assigned_slot') is not None or not obj.get('rejected_reason')
-        )
-        if overlay and active and obj.get('top_mask') is not None:
-            mask = obj['top_mask'] > 0
-            tint = _ACTIVE_MASK_COLOR if obj.get('graspable', True) else _BLOCKED_MASK_COLOR
-            image[mask] = (image[mask].astype(float) * 0.65 + np.array(tint) * 0.35).astype(np.uint8)
-        if obj.get('assigned_slot'):
-            label_cls = f"{obj['assigned_slot']}:{obj['class_name']}"
-        elif obj.get('rejected_reason'):
-            label_cls = f"rej:{obj['rejected_reason']}"
-        elif obj.get('status') != 'ok':
-            label_cls = f"{obj['class_name']}:{obj.get('reason', 'rej')}"
-        else:
-            label_cls = obj.get('role') or obj['class_name']
-        det_info = {
-            'bbox_xyxy': obj['bbox_xyxy'],
-            'class_name': label_cls,
-            'score': obj['score'],
-        }
-        draw_review_box(image, obj['bbox_xyxy'])
-        draw_detection_label(image, det_info, idx)
-        if depth_image is not None:
-            draw_review_box(depth_image, obj['bbox_xyxy'])
-            draw_detection_label(depth_image, det_info, idx)
-        if active and obj.get('center_px') is not None:
-            pt = tuple(round(v) for v in obj['center_px'])
-            for color, size, thick in (((0, 0, 0), 22, 6), ((255, 255, 255), 20, 4), ((255, 0, 255), 18, 2)):
-                cv2.drawMarker(image, pt, color, cv2.MARKER_CROSS, size, thick)
-                if depth_image is not None:
-                    cv2.drawMarker(depth_image, pt, color, cv2.MARKER_CROSS, size, thick)
-            yaw_val = obj.get('output_yaw_rad', obj.get('yaw_rad'))
-            if yaw_val is not None:
-                axis_len = 46
-                dx = int(round(axis_len * math.cos(float(yaw_val))))
-                dy = int(round(axis_len * math.sin(float(yaw_val))))
-                arrow_color = (0, 255, 0) if obj.get('graspable', True) else (0, 60, 255)
-                cv2.arrowedLine(image, pt, (pt[0] + dx, pt[1] + dy), arrow_color, 3, cv2.LINE_AA, tipLength=0.28)
-                if depth_image is not None:
-                    cv2.arrowedLine(depth_image, pt, (pt[0] + dx, pt[1] + dy), arrow_color, 3, cv2.LINE_AA, tipLength=0.28)
-
-    if depth_image is not None:
-        cv2.rectangle(depth_image, (0, 0), (depth_image.shape[1] - 1, 24), (0, 0, 0), -1)
-        cv2.putText(depth_image, 'GEMINI 336L MEDIAN DEPTH | BLACK=INVALID 0-2000mm', (8, 17),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
-
-    panel_h = max(image.shape[0], 440)
-    panel = np.full((panel_h, 540, 3), 28, np.uint8)
-    _text(panel, 'GEMINI 336L OVERHEAD ARM VISION | /rgbd_arm/targets', 24)
-    if capturing:
-        mode_line, mode_color = 'CAPTURING BURST...', (0, 200, 255)
-    elif continuous:
-        mode_line, mode_color = 'CONTINUOUS PREVIEW (P: pause | Space/C: trigger)', (150, 230, 150)
-    else:
-        mode_line, mode_color = 'STANDBY (Space/C: capture | P: continuous)', (255, 210, 120)
-    _text(panel, mode_line, 48, mode_color)
-    _text(panel, f"Input RGB/D FPS: {stats.get('color_fps', 0):.1f}/{stats.get('depth_fps', 0):.1f} | "
-                 f"Burst: {result.get('burst_count', 1)}", 74)
-    gp = result.get('ground_plane')
-    gp_text = f"{gp['source']} (inliers={gp['inlier_ratio']:.0%})" if gp else 'none (fallback)'
-    _text(panel, f"Ground: {gp_text}", 98)
-    t = result['timing_ms']
-    _text(panel, f"Time ms: total={t['total']:.1f} yolo={t['inference']:.1f} geom={t['geometry_color']:.1f}", 122)
-    _text(panel, 'Optical frame (m/rad): X right, Y down, Z forward', 146)
-
-    scene = result['scene']
-    y = 182
-    if scene.get('warning'):
-        _text(panel, f"WARN: {scene['warning']}", y, (0, 140, 255))
-        y += 26
-    targets = scene.get('targets') or []
-    if not targets:
-        _text(panel, 'TARGETS: NONE', y, (140, 140, 140))
-    for idx_t, gt in enumerate(targets[:5]):
-        if y > panel_h - 60:
-            break
-        x, yy, z = gt['center_m']
-        yaw_deg = math.degrees(float(gt['yaw_rad']))
-        ok_tag = 'OK' if gt['graspable'] else 'NO'
-        color = (140, 230, 140) if gt['graspable'] else (80, 130, 255)
-        _text(
-            panel,
-            f"#{idx_t} [{ok_tag}] st={gt['state']}({gt['label']}) yaw={yaw_deg:+.1f}d",
-            y,
-            color,
-        )
-        _text(
-            panel,
-            f"   pos=({x:+.3f},{yy:+.3f},{z:+.3f})m tilt={gt['tilt_deg']:.1f}d rms={gt['edge_rms_mm']:.1f}mm",
-            y + 20,
-        )
-        y += 46
-
-    _text(panel, 'Keys: Space/C=capture P=continuous D=depth M=mask S=snap Q=quit', panel_h - 18)
-
-    depth_w = depth_image.shape[1] if depth_image is not None else 0
-    canvas = np.zeros((panel_h, image.shape[1] + depth_w + panel.shape[1], 3), np.uint8)
-    canvas[:image.shape[0], :image.shape[1]] = image
-    if depth_image is not None:
-        canvas[:depth_image.shape[0], image.shape[1]:image.shape[1] + depth_w] = depth_image
-    canvas[:, image.shape[1] + depth_w:] = panel
-    return canvas
-
-
 def save_arm_snapshot(root: Path, result: dict, shown: np.ndarray, metadata: dict) -> Path:
     """保存触发快照：原始融合深度/彩图、叠加图与完整结果 JSON。"""
     path = Path(root) / (datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:8])
@@ -548,7 +445,10 @@ def save_arm_snapshot(root: Path, result: dict, shown: np.ndarray, metadata: dic
     for name, img in (('rectified.png', result['image']), ('overlay.png', shown)):
         if not cv2.imwrite(str(path / name), img):
             raise OSError(f'cannot save {name}')
-    clean_objs = [{k: v for k, v in obj.items() if k != 'top_mask'} for obj in result['objects']]
+    clean_objs = [
+        {k: v for k, v in obj.items() if k not in ('top_mask', 'diag_mask')}
+        for obj in result['objects']
+    ]
     payload = {
         **metadata,
         'pair': result['pair'],

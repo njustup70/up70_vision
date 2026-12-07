@@ -74,6 +74,8 @@ class Detection:
     color: str | None = None
     color_ratio: float = 0.0
     valid_pixels: int = 0
+    #: OBB 检测器给出的四角（图像坐标，顺时针）；HBB 检测器为 None。
+    obb_xyxyxyxy: tuple[tuple[float, float], ...] | None = None
 
     @property
     def width(self) -> int:

@@ -183,7 +183,7 @@ def measure_planes(depth, intrinsics, box, valid_color=None, params=None):
 
 def draw_review_box(image, box):
     """黑色描边加粗绿框，确保缩小显示时仍能与黄色平面区分。"""
-    x1, y1, x2, y2 = box
+    x1, y1, x2, y2 = (int(round(float(v))) for v in box)
     cv2.rectangle(image, (x1, y1), (x2-1, y2-1), (0, 0, 0), 8)
     cv2.rectangle(image, (x1, y1), (x2-1, y2-1), (0, 255, 0), 4)
 
@@ -214,7 +214,7 @@ def draw_detection_label(image, detection, index, plane_index=None):
         scale *= max(1, w - 2 * padding) / max(1, tw)
         (tw, th), baseline = cv2.getTextSize(label, font, scale, thickness)
     label_height = th + baseline + 2 * padding
-    x1, y1, _, _ = detection['bbox_xyxy']
+    x1, y1 = (int(round(float(v))) for v in detection['bbox_xyxy'][:2])
     left = max(0, min(x1, w - tw - 2 * padding))
     top = max(0, min(y1 - label_height, h - label_height))
     cv2.rectangle(image, (left, top), (left + tw + 2 * padding - 1,

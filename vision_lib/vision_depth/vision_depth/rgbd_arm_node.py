@@ -55,7 +55,8 @@ class RgbdArmNode(Node):
             'depth_info_topic': '/camera/depth/camera_info',
             'output_topic': '/rgbd_arm/targets',
             'marker_topic': '/rgbd_arm/markers',
-            'weights': 'models/yolov8n_geminiarm_v3_v4ft.onnx',
+            'weights': 'models/yolov8n_arm_top_obb.onnx',
+            'model_type': 'obb',
             'imgsz': 640,
             'conf': 0.55,
             'iou': 0.45,
@@ -98,7 +99,8 @@ class RgbdArmNode(Node):
             if names == ['']:
                 names = []
             detector, self.model = checked_detector(
-                weights_str, c['imgsz'], c['conf'], c['iou'], classes, names, c['max_detections']
+                weights_str, c['imgsz'], c['conf'], c['iou'], classes, names,
+                c['max_detections'], model_type=c.get('model_type', 'detect'),
             )
         self.arm_config = {
             'file': str(Path(c['arm_config_file']).expanduser().resolve()),
@@ -373,6 +375,7 @@ def run_window(node_factory, args=None) -> int:
     pending_continuous = None
     overlay = True
     depth_visible = True
+    show_fit = True
 
     try:
         node = node_factory()
@@ -415,12 +418,13 @@ def run_window(node_factory, args=None) -> int:
                     shown = np.zeros((480, 960, 3), np.uint8)
                     cv2.putText(shown, problem[:100], (20, 60),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2)
-                    cv2.putText(shown, 'Space/C: capture once | P: continuous | Q/Esc: quit',
+                    cv2.putText(shown, 'Space/C: capture once | P: continuous | D: depth | M: mask | G: fit | Q/Esc: quit',
                                 (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
                 else:
                     shown = render_arm_result(
                         result, node.stats(now), overlay=overlay,
-                        depth_visible=depth_visible, continuous=node.continuous, capturing=capturing,
+                        depth_visible=depth_visible, continuous=node.continuous,
+                        capturing=capturing, show_fit=show_fit,
                     )
                 cv2.imshow('Gemini 336L Arm Vision', shown)
                 key = cv2.waitKey(5) & 255
@@ -442,6 +446,8 @@ def run_window(node_factory, args=None) -> int:
                     overlay = not overlay
                 if key in (ord('d'), ord('D')):
                     depth_visible = not depth_visible
+                if key in (ord('g'), ord('G')):
+                    show_fit = not show_fit
                 if key in (ord('s'), ord('S')) and result is not None:
                     try:
                         saved = save_arm_snapshot(

@@ -309,7 +309,9 @@ def merge_burst_detections(
     for frame_idx, dets in enumerate(frames_detections):
         used_clusters: set[int] = set()
         for det in sorted(dets, key=lambda d: -float(d["score"])):
-            box = tuple(int(v) for v in det["bbox_xyxy"])
+            box = tuple(int(round(float(v))) for v in det["bbox_xyxy"])
+            det_score = float(det["score"])
+            det_obb = det.get("obb_xyxyxyxy")
             best_idx, best_iou = -1, iou_thresh
             for ci, cluster in enumerate(clusters):
                 if ci in used_clusters:
@@ -322,17 +324,23 @@ def merge_burst_detections(
                 clusters.append({
                     "ref_box": box,
                     "boxes": [box],
-                    "scores": [float(det["score"])],
+                    "scores": [det_score],
                     "classes": [(int(det["class_id"]), str(det["class_name"]))],
                     "frames": {frame_idx},
+                    "obb": det_obb,
+                    "obb_score": det_score if det_obb is not None else -1.0,
                 })
                 used_clusters.add(len(clusters) - 1)
             else:
                 c = clusters[best_idx]
                 c["boxes"].append(box)
-                c["scores"].append(float(det["score"]))
+                c["scores"].append(det_score)
                 c["classes"].append((int(det["class_id"]), str(det["class_name"])))
                 c["frames"].add(frame_idx)
+                # 旋转框仅取簇内最高分单帧角点，避免正方形 90° 对称跳变时跨帧均值错位
+                if det_obb is not None and (c.get("obb") is None or det_score > float(c.get("obb_score", -1.0))):
+                    c["obb"] = det_obb
+                    c["obb_score"] = det_score
                 arr = np.median(np.asarray(c["boxes"], dtype=np.float64), axis=0)
                 c["ref_box"] = tuple(int(round(v)) for v in arr)
                 used_clusters.add(best_idx)
@@ -347,12 +355,15 @@ def merge_burst_detections(
         for pair in c["classes"]:
             class_counts[pair] = class_counts.get(pair, 0) + 1
         best_cls = max(class_counts.items(), key=lambda kv: kv[1])[0]
-        merged.append({
+        row = {
             "bbox_xyxy": med_box,
             "class_id": best_cls[0],
             "class_name": best_cls[1],
             "score": float(np.median(c["scores"])),
-        })
+        }
+        if c.get("obb") is not None:
+            row["obb_xyxyxyxy"] = c["obb"]
+        merged.append(row)
     return suppress_overhead_overlaps(
         merged, iou_thresh=suppress_iou_thresh, contain_thresh=contain_thresh
     )
@@ -826,6 +837,64 @@ def build_inner_square_mask(
     return inner
 
 
+def _project_points_px(pts_3d: np.ndarray, intrinsics: Intrinsics) -> list[list[float]] | None:
+    """将相机坐标系下 3D 点集透视投影到像素列表，任一点深度无效时返回 None。"""
+    pts = np.asarray(pts_3d, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or np.any(pts[:, 2] <= 1.0):
+        return None
+    px = intrinsics.fx * pts[:, 0] / pts[:, 2] + intrinsics.cx
+    py = intrinsics.fy * pts[:, 1] / pts[:, 2] + intrinsics.cy
+    return [[round(float(u), 1), round(float(v), 1)] for u, v in zip(px, py)]
+
+
+def project_plane_square_px(
+    center_mm: Sequence[float],
+    plane_axes: Sequence[Sequence[float]],
+    yaw_rad: float,
+    size_mm: float,
+    intrinsics: Intrinsics,
+) -> list[list[float]] | None:
+    """将 3D 顶面拟合正方形（或内缩判色框）四角反投影到像素坐标。"""
+    if float(size_mm) <= 0:
+        return None
+    c_mm = np.asarray(center_mm, dtype=np.float64)
+    e1 = np.asarray(plane_axes[0], dtype=np.float64)
+    e2 = np.asarray(plane_axes[1], dtype=np.float64)
+    half = 0.5 * float(size_mm)
+    c, s = math.cos(float(yaw_rad)), math.sin(float(yaw_rad))
+    uv_corners = ((-half, -half), (half, -half), (half, half), (-half, half))
+    pts_3d = np.array([
+        c_mm + (u * c - v * s) * e1 + (u * s + v * c) * e2
+        for u, v in uv_corners
+    ], dtype=np.float64)
+    return _project_points_px(pts_3d, intrinsics)
+
+
+def _project_rect2d_px(
+    p0: np.ndarray,
+    e1: np.ndarray,
+    e2: np.ndarray,
+    rect_2d,
+    intrinsics: Intrinsics,
+) -> list[list[float]] | None:
+    """将平面内 minAreaRect 四角反投影到像素坐标。"""
+    box_2d = cv2.boxPoints(rect_2d)
+    pts_3d = np.array([p0 + float(x) * e1 + float(y) * e2 for x, y in box_2d], dtype=np.float64)
+    return _project_points_px(pts_3d, intrinsics)
+
+
+def _make_full_mask(
+    local_mask: np.ndarray,
+    box_roi: tuple[int, int, int, int],
+    img_shape: tuple[int, int],
+) -> np.ndarray:
+    """将局部 ROI 二值掩码映射回整幅图像坐标系用于可视化诊断。"""
+    x1, y1, x2, y2 = box_roi
+    full = np.zeros(img_shape, dtype=np.uint8)
+    full[y1:y2, x1:x2] = local_mask
+    return full
+
+
 def _evaluate_plane_candidate(
     pts_raw: np.ndarray,
     uv_raw: np.ndarray,
@@ -851,23 +920,45 @@ def _evaluate_plane_candidate(
         kernel = np.ones((ksize, ksize), dtype=np.uint8)
         eroded = _keep_largest_component(cv2.erode(local_mask, kernel, iterations=1))
         if np.count_nonzero(eroded) < params.min_top_points:
-            return {"status": "rejected", "reason": "insufficient_eroded_points"}, None
+            return {
+                "status": "rejected",
+                "reason": "insufficient_eroded_points",
+                "diag_mask": _make_full_mask(raw_local, box_roi, img_shape),
+            }, None
         local_mask = eroded
 
     keep_px = local_mask[uv_raw[:, 1] - y1, uv_raw[:, 0] - x1] > 0
     pts_in = pts_raw[keep_px].astype(np.float64)
     uv_in = uv_raw[keep_px]
     if len(pts_in) < params.min_top_points:
-        return {"status": "rejected", "reason": "too_few_plane_inliers"}, None
+        return {
+            "status": "rejected",
+            "reason": "too_few_plane_inliers",
+            "diag_mask": _make_full_mask(local_mask, box_roi, img_shape),
+        }, None
 
     p0 = pts_in.mean(axis=0)
     _, singular, vt = np.linalg.svd(pts_in - p0, full_matrices=False)
     if len(singular) < 2 or singular[1] <= 1e-6:
-        return {"status": "rejected", "reason": "degenerate_plane"}, None
+        return {
+            "status": "rejected",
+            "reason": "degenerate_plane",
+            "diag_mask": _make_full_mask(local_mask, box_roi, img_shape),
+        }, None
     normal = vt[-1]
     if float(normal @ (-p0)) < 0:
         normal = -normal
     d_final = float(-normal @ p0)
+
+    e1, e2 = _plane_basis(normal)
+    centered = pts_in - p0
+    xy_2d = np.column_stack((centered @ e1, centered @ e2)).astype(np.float32)
+    rect_2d = cv2.minAreaRect(xy_2d)
+    (cx2d, cy2d), (rw, rh), angle_deg = rect_2d
+    geom_center_mm = p0 + float(cx2d) * e1 + float(cy2d) * e2
+    long_mm, short_mm = float(max(rw, rh)), float(min(rw, rh))
+    obs_rect_px = _project_rect2d_px(p0, e1, e2, rect_2d, intrinsics)
+    diag_mask = _make_full_mask(local_mask, box_roi, img_shape)
 
     cos_tilt = min(1.0, abs(float(normal @ ref_up)))
     tilt_deg = math.degrees(math.acos(cos_tilt))
@@ -875,28 +966,11 @@ def _evaluate_plane_candidate(
         return {
             "status": "rejected",
             "reason": f"excessive_top_tilt_{tilt_deg:.1f}deg",
-            "tilt_deg": float(tilt_deg),
-            "inlier_count": int(len(pts_in)),
-        }, None
-
-    e1, e2 = _plane_basis(normal)
-    centered = pts_in - p0
-    xy_2d = np.column_stack((centered @ e1, centered @ e2)).astype(np.float32)
-    (cx2d, cy2d), (rw, rh), angle_deg = cv2.minAreaRect(xy_2d)
-    geom_center_mm = p0 + float(cx2d) * e1 + float(cy2d) * e2
-    long_mm, short_mm = float(max(rw, rh)), float(min(rw, rh))
-    aspect = long_mm / max(1e-6, short_mm)
-    if (
-        short_mm < params.min_top_extent_mm
-        or long_mm > params.max_top_extent_mm
-        or aspect > params.max_top_aspect_ratio
-    ):
-        return {
-            "status": "rejected",
-            "reason": "invalid_extent",
             "extent_mm": [long_mm, short_mm],
             "tilt_deg": float(tilt_deg),
             "inlier_count": int(len(pts_in)),
+            "obs_rect_px": obs_rect_px,
+            "diag_mask": diag_mask,
         }, None
 
     pixel_areas = (
@@ -907,6 +981,24 @@ def _evaluate_plane_candidate(
     step_mm = float(np.median(pts_in[:, 2])) / math.sqrt(intrinsics.fx * intrinsics.fy)
     rect_area = max(1e-6, (long_mm + step_mm) * (short_mm + step_mm))
     fill_ratio = min(1.0, float(np.sum(pixel_areas)) / rect_area)
+
+    aspect = long_mm / max(1e-6, short_mm)
+    if (
+        short_mm < params.min_top_extent_mm
+        or long_mm > params.max_top_extent_mm
+        or aspect > params.max_top_aspect_ratio
+    ):
+        return {
+            "status": "rejected",
+            "reason": "invalid_extent",
+            "extent_mm": [long_mm, short_mm],
+            "fill_ratio": float(fill_ratio),
+            "tilt_deg": float(tilt_deg),
+            "inlier_count": int(len(pts_in)),
+            "obs_rect_px": obs_rect_px,
+            "diag_mask": diag_mask,
+        }, None
+
     if fill_ratio < params.min_top_fill_ratio:
         return {
             "status": "rejected",
@@ -915,6 +1007,8 @@ def _evaluate_plane_candidate(
             "fill_ratio": float(fill_ratio),
             "tilt_deg": float(tilt_deg),
             "inlier_count": int(len(pts_in)),
+            "obs_rect_px": obs_rect_px,
+            "diag_mask": diag_mask,
         }, None
 
     touch_px = int(np.count_nonzero((raw_local > 0) & (dead_touch_roi > 0)))
@@ -927,6 +1021,8 @@ def _evaluate_plane_candidate(
             "tilt_deg": float(tilt_deg),
             "border_touch_px": touch_px,
             "inlier_count": int(len(pts_in)),
+            "obs_rect_px": obs_rect_px,
+            "diag_mask": diag_mask,
         }, None
 
     erode_mm = float(params.erode_px) * step_mm
@@ -961,6 +1057,9 @@ def _evaluate_plane_candidate(
         yaw_rad = float(sq_fit["yaw_rad"])
         geom_center_mm = p0 + sq_fit["center_2d"][0] * e1 + sq_fit["center_2d"][1] * e2
 
+    fit_square_px = project_plane_square_px(
+        geom_center_mm, (e1, e2), yaw_rad, nominal_size_mm, intrinsics
+    )
     out_mask = np.zeros((h, w), dtype=np.uint8)
     out_mask[uv_in[:, 1], uv_in[:, 0]] = 255
     support_ratio = _center_support_ratio(
@@ -970,22 +1069,34 @@ def _evaluate_plane_candidate(
         return {
             "status": "rejected",
             "reason": "insufficient_center_support",
+            "center_mm": geom_center_mm.tolist(),
             "extent_mm": [long_mm, short_mm],
             "fill_ratio": float(fill_ratio),
             "center_support_ratio": float(support_ratio),
+            "edge_rms_mm": float(edge_rms_mm),
+            "nominal_size_mm": float(nominal_size_mm),
             "tilt_deg": float(tilt_deg),
             "inlier_count": int(len(pts_in)),
+            "obs_rect_px": obs_rect_px,
+            "fit_square_px": fit_square_px,
+            "diag_mask": out_mask,
         }, None
 
     if params.use_fixed_square_fit and edge_rms_mm > params.fixed_fit_max_residual_mm:
         return {
             "status": "rejected",
             "reason": "high_square_fit_residual",
+            "center_mm": geom_center_mm.tolist(),
             "extent_mm": [long_mm, short_mm],
+            "fill_ratio": float(fill_ratio),
+            "center_support_ratio": float(support_ratio),
             "edge_rms_mm": float(edge_rms_mm),
             "nominal_size_mm": float(nominal_size_mm),
             "tilt_deg": float(tilt_deg),
             "inlier_count": int(len(pts_in)),
+            "obs_rect_px": obs_rect_px,
+            "fit_square_px": fit_square_px,
+            "diag_mask": out_mask,
         }, None
 
     residual = np.abs(pts_in @ normal + d_final)
@@ -1017,6 +1128,8 @@ def _evaluate_plane_candidate(
         "center_support_ratio": float(support_ratio),
         "inlier_count": int(len(pts_in)),
         "residual_rms_mm": float(np.sqrt(np.mean(residual ** 2))),
+        "obs_rect_px": obs_rect_px,
+        "fit_square_px": fit_square_px,
         "_elev_mm": float(elev_mm),
     }, out_mask
 
@@ -1229,20 +1342,36 @@ def measure_overhead_top(
     ground_plane: GroundPlane | None = None,
     params: OverheadParams | None = None,
     seed_mask: np.ndarray | None = None,
+    roi_polygon: Sequence[Sequence[float]] | None = None,
 ) -> tuple[dict, np.ndarray]:
     """提取俯视框内最上方水平平面的 3D 几何中心、固定正方形 L-Shape 偏航角与掩码。"""
     params = params or OverheadParams()
     params.validate()
     h, w = depth_mm.shape
-    x1, y1, x2, y2 = (int(v) for v in box)
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(w, x2), min(h, y2)
+    x1, y1, x2, y2 = (int(round(float(v))) for v in box)
     empty_mask = np.zeros((h, w), dtype=np.uint8)
-    if x2 <= x1 or y2 <= y1:
-        return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
-
     roi_valid = np.zeros((h, w), dtype=bool)
-    roi_valid[y1:y2, x1:x2] = True
+    poly_pts = None
+    if roi_polygon is not None:
+        arr = np.asarray(roi_polygon, dtype=np.float64).reshape(-1, 2)
+        if arr.shape[0] >= 3 and np.all(np.isfinite(arr)):
+            poly_pts = arr
+    if poly_pts is not None:
+        poly_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(poly_mask, [np.round(poly_pts).astype(np.int32)], 255)
+        ys_p, xs_p = np.nonzero(poly_mask)
+        if len(xs_p) == 0:
+            return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
+        # 用光栅化后的实际像素半开包围盒，防止边界点 u==x2 或 v==y2 越界
+        x1, y1 = int(xs_p.min()), int(ys_p.min())
+        x2, y2 = int(xs_p.max()) + 1, int(ys_p.max()) + 1
+        roi_valid |= poly_mask > 0
+    else:
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            return {"status": "no_plane", "reason": "empty_bbox"}, empty_mask
+        roi_valid[y1:y2, x1:x2] = True
     roi_valid &= (depth_mm > 0)
     if valid_mask is not None:
         roi_valid &= np.asarray(valid_mask, dtype=bool)
@@ -1301,7 +1430,7 @@ def measure_overhead_top(
     rounds = params.max_planes + (1 if ground_plane is None else 0)
     grow_cos_min = math.cos(math.radians(float(params.max_top_tilt_deg)))
     accepted: list[tuple[dict, np.ndarray]] = []
-    rejected_tilts: list[float] = []
+    rejected_tilts: list[tuple[float, dict]] = []
     rejected_geom: list[dict] = []
 
     for comp_idx in clusters_idx:
@@ -1372,13 +1501,22 @@ def measure_overhead_top(
 
             if cand["status"] == "ok" and mask is not None:
                 if z_box_top is not None and (float(cand["center_mm"][2]) - z_box_top) > 150.0:
-                    rejected_geom.append({"status": "rejected", "reason": "below_foreground_top"})
+                    rejected_geom.append({
+                        "status": "rejected",
+                        "reason": "below_foreground_top",
+                        "extent_mm": cand.get("extent_mm"),
+                        "fill_ratio": cand.get("fill_ratio"),
+                        "tilt_deg": cand.get("tilt_deg"),
+                        "obs_rect_px": cand.get("obs_rect_px"),
+                        "fit_square_px": cand.get("fit_square_px"),
+                        "diag_mask": mask,
+                    })
                     continue
                 accepted.append((cand, mask))
             else:
                 reason = str(cand.get("reason", ""))
                 if reason.startswith("excessive_top_tilt"):
-                    rejected_tilts.append(float(cand.get("tilt_deg", 90.0)))
+                    rejected_tilts.append((float(cand.get("tilt_deg", 90.0)), cand))
                 else:
                     rejected_geom.append(cand)
 
@@ -1403,7 +1541,21 @@ def measure_overhead_top(
                 chosen_cand, chosen_mask = top_tier[0]
                 chosen_cand.pop("_elev_mm", None)
                 return chosen_cand, chosen_mask
-            return {"status": "no_plane", "reason": "ambiguous_planes", "candidate_count": len(accepted)}, empty_mask
+            union_mask = np.zeros((h, w), dtype=np.uint8)
+            for _, m in top_tier:
+                union_mask |= m
+            top0 = top_tier[0][0]
+            return {
+                "status": "no_plane",
+                "reason": "ambiguous_planes",
+                "candidate_count": len(accepted),
+                "extent_mm": top0.get("extent_mm"),
+                "fill_ratio": top0.get("fill_ratio"),
+                "tilt_deg": top0.get("tilt_deg"),
+                "obs_rect_px": top0.get("obs_rect_px"),
+                "fit_square_px": top0.get("fit_square_px"),
+                "diag_mask": union_mask,
+            }, empty_mask
         best_cand.pop("_elev_mm", None)
         return best_cand, accepted[0][1]
 
@@ -1417,12 +1569,10 @@ def measure_overhead_top(
         diag["status"] = "no_plane"
         return diag, empty_mask
     if rejected_tilts:
-        min_tilt = min(rejected_tilts)
-        return {
-            "status": "no_plane",
-            "reason": f"excessive_top_tilt_{min_tilt:.1f}deg",
-            "tilt_deg": float(min_tilt),
-        }, empty_mask
+        _, min_diag = min(rejected_tilts, key=lambda item: item[0])
+        diag = dict(min_diag)
+        diag["status"] = "no_plane"
+        return diag, empty_mask
     return {"status": "no_plane", "reason": "no_valid_plane"}, empty_mask
 
 
