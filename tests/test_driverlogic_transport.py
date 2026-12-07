@@ -12,7 +12,12 @@ from launch.substitutions import LaunchConfiguration
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'ros2_ws/src/vision_depth'))
-from vision_depth.launch_transport import DEFAULT_TRANSPORT, transport_actions
+from vision_depth.launch_transport import (
+    DEFAULT_ARM_DOMAIN_ID,
+    DEFAULT_TRANSPORT,
+    domain_actions,
+    transport_actions,
+)
 
 
 def load_launch(name):
@@ -107,3 +112,47 @@ def test_viewer_forwards_transport_with_scoped_camera_config(monkeypatch, transp
     assert service.run() == 0
     expected = {'inherit': 'rmw_cyclonedds_cpp', 'zenoh': 'rmw_zenoh_cpp', 'fastdds_shm': 'rmw_fastrtps_cpp'}[transport]
     assert seen == [transport, (share+'/config/rgbd_side_viewer.yaml', expected)]
+
+
+def test_domain_actions_validation_and_inherit():
+    """通信域工具函数默认 74，支持 0..232 与 inherit，非法值直接报错。"""
+    assert DEFAULT_ARM_DOMAIN_ID == '74'
+    context = LaunchContext()
+    context.environment['ROS_DOMAIN_ID'] = '97'
+    for action in domain_actions('74'):
+        action.execute(context)
+    assert context.environment['ROS_DOMAIN_ID'] == '74'
+    assert domain_actions('inherit') == []
+    for bad in ('abc', '-1', '233', ''):
+        with pytest.raises(ValueError, match='ros_domain_id'):
+            domain_actions(bad)
+
+
+@pytest.mark.parametrize('domain_arg,expected', [(None, '74'), ('88', '88'), ('inherit', '97')])
+def test_rgbd_arm_launch_fixes_domain_74_and_propagates_to_scoped_camera(monkeypatch, domain_arg, expected):
+    """rgbd_arm.launch.py 默认覆盖父环境 ROS_DOMAIN_ID=74 并穿透到作用域相机与视觉节点。"""
+    module = load_launch('rgbd_arm')
+    share = str(ROOT/'ros2_ws/src/vision_depth')
+    seen = {}
+    monkeypatch.setattr(module, 'get_package_share_directory', lambda name: share)
+    monkeypatch.setattr(module, 'PythonLaunchDescriptionSource', lambda *args: None)
+    monkeypatch.setattr(
+        module,
+        'IncludeLaunchDescription',
+        lambda *args, **kwargs: OpaqueFunction(
+            function=lambda ctx: seen.__setitem__('camera_domain', ctx.environment.get('ROS_DOMAIN_ID')) or []
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        '_arm_node',
+        lambda ctx: seen.__setitem__('node_domain', ctx.environment.get('ROS_DOMAIN_ID')) or [],
+    )
+    service = LaunchService()
+    description = module.generate_launch_description()
+    if domain_arg is not None:
+        description.entities.insert(0, SetLaunchConfiguration('ros_domain_id', domain_arg))
+    monkeypatch.setenv('ROS_DOMAIN_ID', '97')
+    service.include_launch_description(description)
+    assert service.run() == 0
+    assert seen == {'camera_domain': expected, 'node_domain': expected}

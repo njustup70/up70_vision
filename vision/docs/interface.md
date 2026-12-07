@@ -421,6 +421,7 @@ HTTP 形态已实现：`lab/serve_2d.py`（标准库 `http.server`，常驻检�
 ## 5. 俯视吸盘机械臂输出：`/rgbd_arm/targets`（精简版）
 
 - **话题与消息**：`/rgbd_arm/targets`（`vision_interfaces/msg/ArmTargets`），QoS：`RELIABLE` / `VOLATILE` / `KEEP_LAST(1)`。
+- **通信域**：`rgbd_arm.launch.py` 默认固定 `ROS_DOMAIN_ID=74`（与实机控制台一致，可通过 `ros_domain_id:=<编号>` 或 `ros_domain_id:=inherit` 覆盖）；调用 `/rgbd_arm/capture` 与订阅话题的终端需处于同一通信域（已运行旧进程需重启生效）。
 - **坐标系与单位**：`header.frame_id` 为 `camera_color_optical_frame`（**X 向右、Y 向下、Z 向前**），位置单位 **米（m）**，角度单位 **弧度（rad）**，绕光学 `+Z` 轴按右手定则（`atan2(dy, dx)`：0 指向 +X 右侧、+pi/2 指向 +Y 下方、-pi/2 指向 -Y 上方、±pi 指向 -X 左侧）。
 - **消息结构**：
   - `ArmTargets`：`header`、`targets`（`ArmTarget[]`，按 `graspable=True` 优先、光学 `center.x` 从左到右排序）、`status_text`

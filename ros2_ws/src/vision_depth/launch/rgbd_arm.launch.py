@@ -1,5 +1,6 @@
-"""一键启动 D435i 相机与俯视机械臂视觉节点；本地单机联调默认使用 transport:=inherit。"""
+"""一键启动 D435i 相机与俯视机械臂视觉节点；默认固定 ROS_DOMAIN_ID=74 对齐实机控制台。"""
 
+import os
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -8,6 +9,7 @@ from launch.actions import (
     DeclareLaunchArgument,
     GroupAction,
     IncludeLaunchDescription,
+    LogInfo,
     OpaqueFunction,
     SetEnvironmentVariable,
 )
@@ -16,7 +18,24 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-from vision_depth.launch_transport import TRANSPORT_CHOICES, transport_actions
+from vision_depth.launch_transport import (
+    DEFAULT_ARM_DOMAIN_ID,
+    TRANSPORT_CHOICES,
+    domain_actions,
+    transport_actions,
+)
+
+
+def _domain(context):
+    """默认固定 ROS_DOMAIN_ID=74；显式传入其他合法域编号或 inherit 时按参数生效。"""
+    domain_arg = LaunchConfiguration('ros_domain_id').perform(context).strip()
+    actions = domain_actions(domain_arg)
+    if domain_arg.lower() == 'inherit':
+        env = getattr(context, 'environment', os.environ)
+        effective = env.get('ROS_DOMAIN_ID', '0(default)')
+    else:
+        effective = str(int(domain_arg))
+    return [LogInfo(msg=f'rgbd_arm ROS_DOMAIN_ID={effective}'), *actions]
 
 
 def _transport(context):
@@ -57,6 +76,8 @@ def generate_launch_description():
     share = Path(get_package_share_directory('vision_depth'))
     return LaunchDescription([
         DeclareLaunchArgument('start_camera', default_value='true'),
+        DeclareLaunchArgument('ros_domain_id', default_value=DEFAULT_ARM_DOMAIN_ID,
+                              description='ROS 2 通信域 ROS_DOMAIN_ID（默认 74，与实机控制台一致；传 inherit 继承终端环境）'),
         DeclareLaunchArgument('transport', default_value='inherit', choices=TRANSPORT_CHOICES),
         DeclareLaunchArgument('config_file', default_value=str(share / 'config/rgbd_arm.yaml')),
         DeclareLaunchArgument('camera_config', default_value=str(share / 'config/d435i_capture.yaml')),
@@ -67,6 +88,7 @@ def generate_launch_description():
         DeclareLaunchArgument('burst_frames', default_value=''),
         DeclareLaunchArgument('max_runtime_s', default_value=''),
         DeclareLaunchArgument('rviz', default_value='false'),
+        OpaqueFunction(function=_domain),
         OpaqueFunction(function=_transport),
         SetEnvironmentVariable('OPENBLAS_NUM_THREADS', '1'),
         GroupAction(

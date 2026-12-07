@@ -554,9 +554,9 @@ def test_gui_keypress_triggers_capture_and_d435i_launch_args(monkeypatch, tmp_pa
     launch_actions.DeclareLaunchArgument = lambda *a, **kw: None
     launch_actions.GroupAction = lambda **kw: None
     launch_actions.IncludeLaunchDescription = lambda *a, **kw: None
-    launch_actions.LogInfo = lambda *a, **kw: None
+    launch_actions.LogInfo = lambda *a, **kw: ('log', kw.get('msg'))
     launch_actions.OpaqueFunction = lambda **kw: None
-    launch_actions.SetEnvironmentVariable = lambda *a, **kw: None
+    launch_actions.SetEnvironmentVariable = lambda *a, **kw: ('env', a[0], a[1])
     launch_cond.IfCondition = lambda *a, **kw: None
     launch_src.PythonLaunchDescriptionSource = lambda *a, **kw: None
 
@@ -616,6 +616,19 @@ def test_gui_keypress_triggers_capture_and_d435i_launch_args(monkeypatch, tmp_pa
         'max_runtime_s': '',
     })
     assert nodes[0]['parameters'][1] == {'headless': True, 'start_continuous': False, 'burst_frames': 7}
+    monkeypatch.setenv('ROS_DOMAIN_ID', '97')
+    assert arm_launch_mod.DEFAULT_ARM_DOMAIN_ID == '74'
+    assert arm_launch_mod._domain({'ros_domain_id': '74'}) == [
+        ('log', 'rgbd_arm ROS_DOMAIN_ID=74'),
+        ('env', 'ROS_DOMAIN_ID', '74'),
+    ]
+    assert arm_launch_mod._domain({'ros_domain_id': 'inherit'}) == [('log', 'rgbd_arm ROS_DOMAIN_ID=97')]
+    assert arm_launch_mod._domain({'ros_domain_id': '88'}) == [
+        ('log', 'rgbd_arm ROS_DOMAIN_ID=88'),
+        ('env', 'ROS_DOMAIN_ID', '88'),
+    ]
+    with pytest.raises(ValueError, match='ros_domain_id'):
+        arm_launch_mod._domain({'ros_domain_id': 'abc'})
 
 
 def test_rgbd_arm_node_suppresses_nested_boxes_and_keeps_same_side_targets(monkeypatch, tmp_path):
