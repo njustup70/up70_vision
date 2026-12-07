@@ -1,0 +1,74 @@
+# 俯视机械臂视觉配置：地面摆放状态数字映射表与高度/尺寸阈值。
+# 修改数字编号后无需改代码，重启节点即可生效。
+
+# ==============================================================================
+# 1. 地面左右两个物块的摆放状况数字映射表（由用户自行指定，取值 0~255）
+# ==============================================================================
+ground_state_mapping:
+  absent: 0                  # 画面地面区未检测到该侧物块
+  unknown: 0                 # 检测到物块但颜色/朝向不确定
+  top_red_only: 1            # 200 mm 塔顶：纯红朝上（蓝在下方）
+  top_blue_only: 2           # 200 mm 塔顶：纯蓝朝上（红在下方）
+  top_split_red_left: 3      # 200 mm 塔顶：俯视同时见红蓝，红在左、蓝在右
+  top_split_blue_left: 4     # 200 mm 塔顶：俯视同时见红蓝，蓝在左、红在右
+  top_split_red_up: 5        # 200 mm 塔顶：俯视同时见红蓝，红在图像上方、蓝在下方
+  top_split_blue_up: 6       # 200 mm 塔顶：俯视同时见红蓝，蓝在图像上方、红在下方
+  block_red: 7               # 350 mm 纯红方块
+  block_blue: 8              # 350 mm 纯蓝方块
+
+# ==============================================================================
+# 2. 俯视分离塔顶与地面物块的物理参数（米制字段自动换算为内部毫米）
+# ==============================================================================
+overhead:
+  # 塔顶与地面物块离地高度边界（m）：>= tower_min_height_m 判定为塔顶，
+  # [ground_min_height_m, tower_min_height_m) 判定为地面物块。
+  tower_min_height_m: 0.40
+  ground_min_height_m: 0.08
+  min_object_height_m: 0.06
+
+  # 相机到地面的兜底标称距离（m）与标称地面法向（相机光学系：X右、Y下、Z前）。
+  # nominal_ground_z_m 为 0.0 表示仅使用背景地面 RANSAC 自动拟合；
+  # 强烈建议按实测支架离地高度填写（例如 1.60），避免地面被遮挡时退化为无地面模式。
+  nominal_ground_z_m: 0.0
+  nominal_ground_normal: [0.0, 0.0, -1.0]
+
+  # 无地面平面时生效的工作区深度上限（m），排除 > 2.0 m 的远景背景干扰深度分层。
+  max_object_z_m: 2.0
+
+  # 仅检测到单个目标或同侧多目标时，按光学系 X 与 x_split_m 划分左右（m），0.0 表示光轴中心。
+  x_split_m: 0.0
+
+  # 连拍与俯视去重参数（通用双类权重包含度抑制 + 3D 水平中心去重）
+  dedup_box_iou: 0.55
+  dedup_box_contain: 0.65
+  dedup_xy_mm: 130.0
+
+  # 深度滤波、框内多平面剥离、可抓性门控与边界去飞点参数
+  min_burst_valid_ratio: 0.5
+  min_depth_mm: 150.0
+  max_depth_mm: 4000.0
+  top_slab_mm: 30.0
+  erode_px: 1
+  leaf_mm: 4.0
+  plane_thresh_mm: 6.0
+  plane_iters: 200
+  min_top_points: 60
+  max_top_tilt_deg: 18.0
+  max_planes: 3
+  plane_conflict_height_mm: 40.0
+  min_top_extent_mm: 120.0
+  max_top_extent_mm: 430.0
+  max_top_aspect_ratio: 1.65
+  min_top_fill_ratio: 0.68
+  center_support_radius_mm: 25.0
+  min_center_support_ratio: 0.50
+  size_split_mm: 275.0
+  depth_gap_fallback_mm: 200.0
+
+# ==============================================================================
+# 3. 俯视判色与分割朝向参数（HSV 颜色范围仍复用 configs/color_thresholds.yaml）
+# ==============================================================================
+color_layout:
+  color_thresholds_file: configs/color_thresholds.yaml
+  single_color_other_max: 0.12
+  axis_min_sep: 0.10
