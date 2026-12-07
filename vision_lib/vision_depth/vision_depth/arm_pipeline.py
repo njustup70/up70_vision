@@ -1,14 +1,10 @@
-"""俯视机械臂 RGB-D 多帧处理管线：解码、校正、中值降噪、YOLO 共识、3D 定位与判色。
-
-用大白话说
-    每次触发拍照收到连续 N 对彩深图后，先把深度对齐校正到零畸变针孔网格、
-    算逐像素时间中值降噪，再跑 YOLO、地面拟合、上表面几何中心提取与颜色布局分类。
-"""
+"""俯视吸盘机械臂 RGB-D 多帧处理管线：校正、中值降噪、3D 偏航角、判色与吸盘净空。"""
 
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 import uuid
@@ -19,12 +15,17 @@ import yaml
 
 from vision.depth import Intrinsics
 from vision.depth.arm_overhead import (
-    DEFAULT_GROUND_STATE_MAPPING,
+    DEFAULT_TARGET_STATE_MAPPING,
     OverheadParams,
+    build_inner_square_mask,
     classify_overhead_scene,
     estimate_ground_plane,
+    evaluate_suction_clearance,
+    fold_square_yaw,
     measure_overhead_top,
     merge_burst_detections,
+    propose_depth_candidates,
+    resolve_directed_yaw,
     temporal_median_depth,
 )
 from vision.depth.rgbd import RgbdRectifier
@@ -36,8 +37,8 @@ from vision.yolo.pipeline import ColorConfig
 from .color_config import load_color_config
 from .image_decode import image_array
 
-_TOWER_MASK_COLOR = (0, 255, 255)   # BGR 黄色：塔顶上表面内点
-_GROUND_MASK_COLOR = (255, 190, 0)  # BGR 青蓝：地面物块上表面内点
+_ACTIVE_MASK_COLOR = (0, 255, 255)   # BGR 黄色：合格物块顶面内点
+_BLOCKED_MASK_COLOR = (0, 100, 255)  # BGR 橙红：不可吸/受阻物块顶面
 
 
 def checked_detector(weights, imgsz, conf, iou, classes, names, max_detections):
@@ -105,44 +106,50 @@ def colorize_depth(depth, max_mm=2000):
 
 
 def load_arm_config(path: str | Path) -> tuple[dict[str, int], OverheadParams, dict, ColorConfig, dict]:
-    """读取 configs/arm_vision.yaml，校验映射表、高度参数与配套 HSV 阈值。"""
+    """读取 configs/arm_vision.yaml，校验状态映射表、吸盘几何参数与 HSV 阈值。"""
     cfg_path = Path(path).expanduser().resolve()
     with cfg_path.open(encoding='utf-8') as stream:
         raw = yaml.safe_load(stream)
     if not isinstance(raw, dict):
         raise ValueError(f'{cfg_path}: expected a YAML mapping')
 
-    raw_mapping = raw.get('ground_state_mapping')
+    raw_mapping = raw.get('target_state_mapping')
     if raw_mapping is None:
-        mapping = dict(DEFAULT_GROUND_STATE_MAPPING)
+        raw_mapping = raw.get('ground_state_mapping')
+    if raw_mapping is None:
+        mapping = dict(DEFAULT_TARGET_STATE_MAPPING)
     else:
         if not isinstance(raw_mapping, dict) or not raw_mapping:
-            raise ValueError(f'{cfg_path}: ground_state_mapping must be a non-empty mapping')
+            raise ValueError(f'{cfg_path}: target_state_mapping must be a non-empty mapping')
         mapping = {}
         for k, v in raw_mapping.items():
             iv = int(v)
             if not 0 <= iv <= 255:
-                raise ValueError(f'{cfg_path}: ground_state_mapping[{k!r}]={iv} must be in 0..255')
+                raise ValueError(f'{cfg_path}: target_state_mapping[{k!r}]={iv} must be in 0..255')
             mapping[str(k)] = iv
 
     ov = dict(raw.get('overhead') or {})
     meter_to_mm = (
-        ('tower_min_height_m', 'tower_min_height_mm'),
         ('ground_min_height_m', 'ground_min_height_mm'),
+        ('max_ground_height_m', 'max_ground_height_mm'),
         ('min_object_height_m', 'min_object_height_mm'),
         ('nominal_ground_z_m', 'nominal_ground_z_mm'),
         ('max_object_z_m', 'max_object_z_mm'),
-        ('x_split_m', 'x_split_mm'),
     )
     for m_key, mm_key in meter_to_mm:
         if m_key in ov:
-            val_m = float(ov.pop(m_key))
-            ov[mm_key] = val_m * 1000.0
+            ov[mm_key] = float(ov.pop(m_key)) * 1000.0
     if 'nominal_ground_normal' in ov:
         norm_seq = ov.pop('nominal_ground_normal')
         if not isinstance(norm_seq, (list, tuple)) or len(norm_seq) != 3:
             raise ValueError(f'{cfg_path}: nominal_ground_normal must be a 3-element list')
         ov['nominal_ground_normal'] = tuple(float(v) for v in norm_seq)
+    for band_key in ('depth_top_height_band_mm', 'depth_block_height_band_mm'):
+        if band_key in ov:
+            seq = ov.pop(band_key)
+            if not isinstance(seq, (list, tuple)) or len(seq) != 2:
+                raise ValueError(f'{cfg_path}: {band_key} must be a 2-element list')
+            ov[band_key] = (float(seq[0]), float(seq[1]))
     params = OverheadParams(**ov)
     params.validate()
 
@@ -163,7 +170,7 @@ def load_arm_config(path: str | Path) -> tuple[dict[str, int], OverheadParams, d
 
 
 class ArmPipeline:
-    """持有单个 YOLO 检测器与 D435i/Orbbec 兼容校正器，仅在工作线程调用。"""
+    """持有单个 YOLO 检测器（depth_only 时可为空）与彩深校正器，仅在工作线程调用。"""
 
     def __init__(
         self,
@@ -177,15 +184,17 @@ class ArmPipeline:
         self.detector = detector
         self.params = params or OverheadParams()
         self.params.validate()
+        if self.detector is None and self.params.proposal_mode != 'depth_only':
+            raise ValueError(f'detector is required when proposal_mode={self.params.proposal_mode!r}')
         self.thresholds = thresholds
         self.color_cfg = color_cfg or ColorConfig()
         self.color_cfg.validate()
-        self.mapping = dict(ground_state_mapping or DEFAULT_GROUND_STATE_MAPPING)
+        self.mapping = dict(ground_state_mapping or DEFAULT_TARGET_STATE_MAPPING)
         self.layout_cfg = dict(layout_cfg or {})
         self.rectifier = RgbdRectifier()
 
     def __call__(self, job: dict) -> dict:
-        """处理一次触发连拍（1~N 对 RGB-D 图对），返回场景识别结果与可视化所需数据。"""
+        """处理一次触发连拍（1~N 对 RGB-D 图对），返回吸盘目标定位、偏航角与可视化数据。"""
         pairs = job['pairs']
         ci = job['ci']
         di = job['di']
@@ -221,34 +230,58 @@ class ArmPipeline:
         )
         t1 = time.monotonic()
 
-        per_frame_dets = []
-        for img in rect_colors:
-            dets = self.detector.detect(img)
-            per_frame_dets.append([
-                {
-                    'bbox_xyxy': list(d.bbox_xyxy),
-                    'class_id': int(d.class_id),
-                    'class_name': str(d.class_name),
-                    'score': float(d.score),
-                }
-                for d in dets
-            ])
-        consensus = merge_burst_detections(
-            per_frame_dets,
-            suppress_iou_thresh=self.params.dedup_box_iou,
-            contain_thresh=self.params.dedup_box_contain,
-        )
-        t2 = time.monotonic()
-
         h, w = fused_depth.shape
         k = Intrinsics.from_camera_info(pinhole_k, w, h)
+        proposal_mode = self.params.proposal_mode
+
+        yolo_consensus = []
+        if proposal_mode in ('yolo_roi', 'hybrid') and self.detector is not None:
+            per_frame_dets = []
+            for img in rect_colors:
+                dets = self.detector.detect(img)
+                per_frame_dets.append([
+                    {
+                        'bbox_xyxy': list(d.bbox_xyxy),
+                        'class_id': int(d.class_id),
+                        'class_name': str(d.class_name),
+                        'score': float(d.score),
+                        'proposal_source': 'yolo',
+                    }
+                    for d in dets
+                ])
+            yolo_consensus = merge_burst_detections(
+                per_frame_dets,
+                suppress_iou_thresh=self.params.dedup_box_iou,
+                contain_thresh=self.params.dedup_box_contain,
+            )
+            for d in yolo_consensus:
+                d['proposal_source'] = 'yolo'
+        t2 = time.monotonic()
+
         ground_plane = estimate_ground_plane(
             fused_depth,
             k,
-            [d['bbox_xyxy'] for d in consensus],
+            [d['bbox_xyxy'] for d in yolo_consensus],
             valid_mask,
             self.params,
         )
+
+        depth_warning = None
+        if proposal_mode == 'depth_only':
+            if ground_plane is None:
+                consensus = []
+                depth_warning = 'no_ground_plane_for_depth_proposal'
+            else:
+                consensus = propose_depth_candidates(fused_depth, k, ground_plane, valid_mask, self.params)
+        elif proposal_mode == 'hybrid':
+            depth_props = (
+                propose_depth_candidates(fused_depth, k, ground_plane, valid_mask, self.params)
+                if ground_plane is not None
+                else []
+            )
+            consensus = list(yolo_consensus) + list(depth_props)
+        else:
+            consensus = yolo_consensus
 
         hsv = cv2.cvtColor(rep_color, cv2.COLOR_BGR2HSV)
         single_max = float(self.layout_cfg.get('single_color_other_max', 0.12))
@@ -257,9 +290,30 @@ class ArmPipeline:
         objects = []
         for det in consensus:
             meas, top_mask = measure_overhead_top(
-                fused_depth, k, det['bbox_xyxy'], valid_mask, ground_plane, self.params
+                fused_depth,
+                k,
+                det['bbox_xyxy'],
+                valid_mask,
+                ground_plane,
+                self.params,
+                seed_mask=det.get('seed_mask'),
             )
-            mask_arg = top_mask if meas['status'] == 'ok' else None
+            clearance = None
+            mask_arg = None
+            if meas['status'] == 'ok':
+                clearance = evaluate_suction_clearance(
+                    fused_depth, k, meas, valid_mask, self.params
+                )
+                mask_arg = build_inner_square_mask(
+                    top_mask,
+                    k,
+                    meas['center_mm'],
+                    meas['normal'],
+                    meas['plane_axes'],
+                    meas['yaw_rad'],
+                    meas['nominal_size_mm'],
+                    inner_scale=self.params.inner_mask_scale,
+                )
             if self.thresholds is not None:
                 verdict = judge_overhead_layout(
                     hsv,
@@ -288,18 +342,29 @@ class ArmPipeline:
                 if cz > 0:
                     center_px = [k.fx * cx / cz + k.cx, k.fy * cy / cz + k.cy]
 
-            objects.append({
+            obj_entry = {
                 **meas,
                 'bbox_xyxy': det['bbox_xyxy'],
                 'class_id': det['class_id'],
                 'class_name': det['class_name'],
                 'score': det['score'],
+                'proposal_source': det.get('proposal_source', 'yolo'),
                 'color_layout': layout,
                 'color_angle_deg': angle_deg,
                 'color_reason': color_reason,
                 'center_px': center_px,
                 'top_mask': top_mask,
-            })
+            }
+            if clearance is not None:
+                obj_entry.update(clearance)
+            if meas['status'] == 'ok':
+                geom_yaw = fold_square_yaw(float(meas['yaw_rad']))
+                obj_entry['output_yaw_rad'] = (
+                    resolve_directed_yaw(geom_yaw, angle_deg)
+                    if layout.startswith('split_') and angle_deg is not None
+                    else geom_yaw
+                )
+            objects.append(obj_entry)
 
         scene = classify_overhead_scene(
             objects,
@@ -307,6 +372,8 @@ class ArmPipeline:
             self.mapping,
             has_ground_plane=(ground_plane is not None),
         )
+        if depth_warning is not None:
+            scene['warning'] = depth_warning
         for obj, dec in zip(objects, scene.get('decisions', [])):
             obj['role'] = dec.get('role')
             obj['assigned_slot'] = dec.get('assigned_slot')
@@ -360,7 +427,7 @@ def render_arm_result(
     continuous: bool = False,
     capturing: bool = False,
 ) -> np.ndarray:
-    """渲染调试画面：校正彩图 + 深度伪彩图 + 左右塔顶与地面物块诊断面板。"""
+    """渲染调试画面：校正彩图 + 深度伪彩图 + 吸盘目标偏航角与诊断面板。"""
     image = result['image'].copy()
     depth_image = None
     if depth_visible:
@@ -374,10 +441,10 @@ def render_arm_result(
         )
         if overlay and active and obj.get('top_mask') is not None:
             mask = obj['top_mask'] > 0
-            tint = _TOWER_MASK_COLOR if obj.get('role') == 'tower_top' else _GROUND_MASK_COLOR
+            tint = _ACTIVE_MASK_COLOR if obj.get('graspable', True) else _BLOCKED_MASK_COLOR
             image[mask] = (image[mask].astype(float) * 0.65 + np.array(tint) * 0.35).astype(np.uint8)
         if obj.get('assigned_slot'):
-            label_cls = f"{obj.get('role') or obj['class_name']}[{obj['assigned_slot']}]"
+            label_cls = f"{obj['assigned_slot']}:{obj['class_name']}"
         elif obj.get('rejected_reason'):
             label_cls = f"rej:{obj['rejected_reason']}"
         elif obj.get('status') != 'ok':
@@ -400,6 +467,15 @@ def render_arm_result(
                 cv2.drawMarker(image, pt, color, cv2.MARKER_CROSS, size, thick)
                 if depth_image is not None:
                     cv2.drawMarker(depth_image, pt, color, cv2.MARKER_CROSS, size, thick)
+            yaw_val = obj.get('output_yaw_rad', obj.get('yaw_rad'))
+            if yaw_val is not None:
+                axis_len = 46
+                dx = int(round(axis_len * math.cos(float(yaw_val))))
+                dy = int(round(axis_len * math.sin(float(yaw_val))))
+                arrow_color = (0, 255, 0) if obj.get('graspable', True) else (0, 60, 255)
+                cv2.arrowedLine(image, pt, (pt[0] + dx, pt[1] + dy), arrow_color, 3, cv2.LINE_AA, tipLength=0.28)
+                if depth_image is not None:
+                    cv2.arrowedLine(depth_image, pt, (pt[0] + dx, pt[1] + dy), arrow_color, 3, cv2.LINE_AA, tipLength=0.28)
 
     if depth_image is not None:
         cv2.rectangle(depth_image, (0, 0), (depth_image.shape[1] - 1, 24), (0, 0, 0), -1)
@@ -423,32 +499,35 @@ def render_arm_result(
     _text(panel, f"Ground: {gp_text}", 98)
     t = result['timing_ms']
     _text(panel, f"Time ms: total={t['total']:.1f} yolo={t['inference']:.1f} geom={t['geometry_color']:.1f}", 122)
-    _text(panel, 'Optical frame (m): X right, Y down, Z forward', 146)
+    _text(panel, 'Optical frame (m/rad): X right, Y down, Z forward', 146)
 
     scene = result['scene']
     y = 182
-    for side_label, key in (('LEFT_TOP', 'left_top'), ('RIGHT_TOP', 'right_top')):
-        top = scene[key]
-        if top['valid']:
-            x, yy, z = top['center_m']
-            _text(panel, f"{side_label}: ({x:+.4f}, {yy:+.4f}, {z:+.4f}) m  conf={top['confidence']:.2f}",
-                  y, (0, 255, 255))
-            nx, ny, nz = top['normal']
-            _text(panel, f"  normal=({nx:+.3f},{ny:+.3f},{nz:+.3f}) h={top.get('height_above_ground_m')}",
-                  y + 22)
-        else:
-            _text(panel, f"{side_label}: NONE", y, (140, 140, 140))
-        y += 52
-
-    for side_label, key in (('LEFT_BLOCK', 'left_block'), ('RIGHT_BLOCK', 'right_block')):
-        blk = scene[key]
-        color = (140, 230, 140) if blk['valid'] else (140, 140, 140)
-        _text(panel, f"{side_label}: state={blk['state']} ({blk['label']})", y, color)
-        if blk['valid']:
-            x, yy, z = blk['center_m']
-            _text(panel, f"  cls={blk['physical_class']} layout={blk['color_layout']} pos=({x:+.3f},{yy:+.3f},{z:+.3f})m",
-                  y + 22)
-        y += 52
+    if scene.get('warning'):
+        _text(panel, f"WARN: {scene['warning']}", y, (0, 140, 255))
+        y += 26
+    targets = scene.get('targets') or []
+    if not targets:
+        _text(panel, 'TARGETS: NONE', y, (140, 140, 140))
+    for idx_t, gt in enumerate(targets[:5]):
+        if y > panel_h - 60:
+            break
+        x, yy, z = gt['center_m']
+        yaw_deg = math.degrees(float(gt['yaw_rad']))
+        ok_tag = 'OK' if gt['graspable'] else 'NO'
+        color = (140, 230, 140) if gt['graspable'] else (80, 130, 255)
+        _text(
+            panel,
+            f"#{idx_t} [{ok_tag}] st={gt['state']}({gt['label']}) yaw={yaw_deg:+.1f}d",
+            y,
+            color,
+        )
+        _text(
+            panel,
+            f"   pos=({x:+.3f},{yy:+.3f},{z:+.3f})m tilt={gt['tilt_deg']:.1f}d rms={gt['edge_rms_mm']:.1f}mm",
+            y + 20,
+        )
+        y += 46
 
     _text(panel, 'Keys: Space/C=capture P=continuous D=depth M=mask S=snap Q=quit', panel_h - 18)
 

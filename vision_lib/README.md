@@ -8,13 +8,13 @@
 
 ```text
 vision_lib/
-  vision/            # 纯 Python：Orbbec 零畸变 D2C 彩深校正、多帧中值降噪、俯视几何定位、YOLO+HSV
+  vision/            # 纯 Python：Orbbec 零畸变 D2C 彩深校正、多帧中值降噪、固定正方形 L-Shape、YOLO+HSV
   vision_depth/      # ROS 2 节点、Orbbec Gemini 336L 启动文件与参数配置
-  vision_interfaces/ # 自定义消息 ArmTargets.msg
+  vision_interfaces/ # 自定义消息 ArmTarget.msg / ArmTargets.msg
   pyproject.toml
   requirements.txt
 configs/
-  arm_vision.yaml    # 地面摆放数字编号映射表与塔顶高度阈值（直接改数字即可）
+  arm_vision.yaml    # 吸盘目标状态编号映射表、固定正方形与净空参数
   color_thresholds.yaml
 models/
   SHA256SUMS                         # 权重哈希校验清单
@@ -94,36 +94,40 @@ ros2 launch vision_depth rgbd_arm.launch.py rviz:=true
 
 - **话题名**：`/rgbd_arm/targets`
 - **消息类型**：`vision_interfaces/msg/ArmTargets`（QoS：`RELIABLE` / `VOLATILE` / `KEEP_LAST(1)`）
-- **坐标系与单位**：`header.frame_id` 为相机彩色光学坐标系（默认 `camera_color_optical_frame`，**X 向右、Y 向下、Z 向前**），坐标单位为**米（m）**。
+- **坐标系与单位**：`header.frame_id` 为相机彩色光学坐标系（默认 `camera_color_optical_frame`，**X 向右、Y 向下、Z 向前**），坐标单位为**米（m）**，角度单位为**弧度（rad）**。
+- **偏航角约定**：绕光学 `+Z` 轴右手定则（`atan2(dy, dx)`：`0` 指向 `+X` 右侧、`+pi/2` 指向 `+Y` 下方、`-pi/2` 指向 `-Y` 上方、`±pi` 指向 `-X` 左侧）。
 
-核心字段：
+顶层消息 `ArmTargets` 字段：
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `header.stamp` | `builtin_interfaces/Time` | 图像采集时间戳（代表帧深度图时间，`sec` + `nanosec`，与 3D 观测时刻对齐） |
-| `timestamp_ns` | `int64` | 图像采集时间戳（纳秒整数，与 `header.stamp` 一致，便于直接读取） |
-| `left_top_valid` / `right_top_valid` | `bool` | 左右塔顶是否有效检出 |
-| `left_top_center` / `right_top_center` | `geometry_msgs/Point` | 左右两个塔顶**上表面中心**坐标（相机光学系，单位 `m`） |
-| `left_top_normal` / `right_top_normal` | `geometry_msgs/Vector3` | 上表面朝向相机的单位法向 |
-| `left_block_state` / `right_block_state` | `uint8` | 左右两个地面物块的摆放状况数字编码 |
+| `header` | `std_msgs/Header` | 采集时间戳（代表帧深度图时间）与光学坐标系 |
+| `targets` | `ArmTarget[]` | 视野内合格地面物块（按 `graspable=True` 优先 → `center.x` 从左到右排列） |
+| `status_text` | `string` | 单行状态摘要，方便现场排查 |
 
-地面物块默认编号（可在 [configs/arm_vision.yaml](configs/arm_vision.yaml) 的 `ground_state_mapping` 中**自行指定数字**，改后重启生效）：
+单个目标 `ArmTarget` 核心字段：
 
-| 默认数字 | 状态键名 | 含义 |
+| 字段 | 类型 | 含义 |
 |---|---|---|
-| `0` | `absent` / `unknown` | 该侧地面无物块或无法判断 |
-| `1` | `top_red_only` | 200 mm 塔顶：纯红朝上 |
-| `2` | `top_blue_only` | 200 mm 塔顶：纯蓝朝上 |
-| `3` | `top_split_red_left` | 200 mm 塔顶：俯视红蓝对半，红左蓝右 |
-| `4` | `top_split_blue_left` | 200 mm 塔顶：俯视红蓝对半，蓝左红右 |
-| `5` | `top_split_red_up` | 200 mm 塔顶：俯视红蓝对半，红上蓝下 |
-| `6` | `top_split_blue_up` | 200 mm 塔顶：俯视红蓝对半，蓝上红下 |
-| `7` | `block_red` | 350 mm 纯红方块 |
-| `8` | `block_blue` | 350 mm 纯蓝方块 |
+| `state` | `uint8` | 物块类别与颜色状态编号（`0~5`，可在 [configs/arm_vision.yaml](configs/arm_vision.yaml) 自定义） |
+| `center` | `geometry_msgs/Point` | 吸盘吸附点 / 顶面物理中心 `(x, y, z)`（相机光学系，单位 `m`） |
+| `yaw_rad` | `float32` | `STATE_TOP_SPLIT` 时为 `[-pi, pi)`（蓝→红有向角）；其余纯色状态为 `[-pi/4, pi/4)`（边线回正角） |
+| `graspable` | `bool` | 吸盘安全门控（倾角合格、中心支撑完整、正方形拟合残差小、上方 55 mm 净空无遮挡） |
+
+默认 `state` 编号表：
+
+| 默认数字 | 常量 / 状态键名 | 含义 |
+|---|---|---|
+| `0` | `STATE_UNKNOWN` / `unknown` | 颜色或朝向不确定 |
+| `1` | `STATE_TOP_RED` / `top_red` | 200 mm 塔顶：纯红朝上（`yaw_rad` 在 `[-pi/4, pi/4)`） |
+| `2` | `STATE_TOP_BLUE` / `top_blue` | 200 mm 塔顶：纯蓝朝上（`yaw_rad` 在 `[-pi/4, pi/4)`） |
+| `3` | `STATE_TOP_SPLIT` / `top_split` | 200 mm 塔顶：红蓝对半朝上（`yaw_rad` 在 `[-pi, pi)`，蓝半区指向红半区） |
+| `4` | `STATE_BLOCK_RED` / `block_red` | 350 mm 纯红方块（`yaw_rad` 在 `[-pi/4, pi/4)`） |
+| `5` | `STATE_BLOCK_BLUE` / `block_blue` | 350 mm 纯蓝方块（`yaw_rad` 在 `[-pi/4, pi/4)`） |
 
 ---
 
-## 6. 减小误差与底盘 ±50 mm XY 矫正说明
+## 6. 减小误差、旋转角求法与底盘矫正说明
 
-1. **视觉侧降噪与去偏**：Gemini 336L 运行于 `848x480@30` `aligned` 模式（`enable_frame_sync:=true`、`depth_registration:=true`、`enable_depth_scale:=true`），关闭 `spatial` / `temporal` / `hole_filling` 等插值后处理以保留边缘原始深度；触发拍照后连采 **5 帧**做逐像素时间中值滤波与多帧检测框共识；对上表面掩码腐蚀去飞点后，在平面二维坐标系拟合最小外接矩形求**几何中心**（不受局部反光孔洞与透视密度偏差拉偏）。
-2. **机械臂矫正建议**：底盘停稳后再调用 `/rgbd_arm/capture`；将 `/rgbd_arm/targets` 给出的相机光学系坐标通过手眼标定 TF 转换到机械臂基座系后，直接用于补偿底盘 `±50 mm` XY 误差。
+1. **视觉侧降噪与 3D L-Shape 偏航角**：Gemini 336L 运行于 `848x480@30` `aligned` 模式（`enable_frame_sync:=true`、`depth_registration:=true`、`enable_depth_scale:=true`），关闭 `spatial` / `temporal` / `hole_filling` 等插值后处理以保留边缘原始深度；触发拍照后连采 **5 帧**做逐像素时间中值滤波与多帧检测框共识；对上表面腐蚀并反投影到 3D 顶面平面后，用**固定边长（200 / 350 mm）L-Shape 正方形拟合**求真实物理中心与边线角，红蓝对半塔顶再结合内缩 70% 核心区的蓝→红向量恢复 `[-pi, pi)` 有向角。
+2. **机械臂矫正建议**：底盘停稳后再调用 `/rgbd_arm/capture`；将 `/rgbd_arm/targets` 给出的 `center` 通过手眼标定 TF 转到机械臂基座系补偿 XY 偏移，并直接读取 `yaw_rad` 与 `state` 执行对应的吸取、旋转对齐或翻转动作。
