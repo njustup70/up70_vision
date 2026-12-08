@@ -442,7 +442,7 @@ def _draw_footer(canvas: np.ndarray, scene: dict, footer_h: int) -> None:
     cv2.rectangle(canvas, (0, y0), (w - 1, h - 1), _BG_BAR, -1)
     cv2.line(canvas, (0, y0), (w - 1, y0), _BORDER_LINE, 1)
 
-    keys_str = 'Keys: Space/C=cap P=cont M=mask D=dep G=fit S=snap Q=quit'
+    keys_str = 'Keys: Space/C=cap P=cont M=mask D=dep G=fit S=snap B=calib Q=quit'
     scale = 0.43 if w >= 1200 else 0.36
     (kw, _), _ = cv2.getTextSize(keys_str, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
     keys_x = max(12, w - kw - 12)
@@ -799,6 +799,7 @@ def render_arm_result(
     continuous: bool = False,
     capturing: bool = False,
     show_fit: bool = True,
+    notice: tuple[str, tuple[int, int, int]] | None = None,
 ) -> np.ndarray:
     """渲染新版 2x1 调试画面：顶部状态栏 + 彩图/深度双视口 + 底部全量诊断表格 + 页脚。"""
     image, depth_image = _render_image_pair(result, overlay=overlay, depth_visible=depth_visible, show_fit=show_fit)
@@ -862,4 +863,13 @@ def render_arm_result(
 
     _draw_table(canvas, y_img + img_h + mid_gap, result, rows, extra_count, params)
     _draw_footer(canvas, scene, footer_h)
+    if notice is not None and notice[0]:
+        msg, color = notice
+        banner_h = 26
+        by0 = y_img + 6
+        bx0 = x_left + 8
+        bx1 = min(canvas_w - 8, x_left + img_block_w - 8)
+        cv2.rectangle(canvas, (bx0, by0), (bx1, by0 + banner_h), (20, 24, 28), -1)
+        cv2.rectangle(canvas, (bx0, by0), (bx1, by0 + banner_h), color, 1)
+        _put_text(canvas, msg[:120], (bx0 + 10, by0 + 18), scale=0.45 if wide else 0.38, color=color)
     return canvas

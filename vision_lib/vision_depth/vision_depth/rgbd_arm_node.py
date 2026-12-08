@@ -21,6 +21,8 @@ from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
 from std_srvs.srv import SetBool, Trigger
 
+from vision.depth import Intrinsics
+
 from .arm_pipeline import (
     ArmPipeline,
     checked_detector,
@@ -30,6 +32,11 @@ from .arm_pipeline import (
     save_arm_snapshot,
 )
 from .arm_publish import ArmTargetsPublisher
+from .ground_calibrate import (
+    calibrate_ground_from_frame,
+    resolve_safe_sync_target,
+    update_arm_vision_yaml,
+)
 from .sensor_qos import sensor_qos
 from .side_sync import LatestWorker, RgbdSynchronizer
 
@@ -350,6 +357,71 @@ class RgbdArmNode(Node):
 
         return self.last_result, problem_text, capturing
 
+    def calibrate_and_sync_yaml(self, result: dict, shown: np.ndarray) -> tuple[bool, str]:
+        """一键按当前快照标定工作桌面/地面平面、校验后同步写入 YAML 并立即热加载生效。"""
+        saved = save_arm_snapshot(
+            self.run_dir / 'snapshots',
+            result,
+            shown,
+            {'model': self.model, 'config': self.config, 'arm_config': self.arm_config},
+        )
+        intr_dict = result.get('intrinsics')
+        depth = result['depth']
+        if isinstance(intr_dict, dict):
+            intr = Intrinsics(
+                fx=float(intr_dict['fx']),
+                fy=float(intr_dict['fy']),
+                cx=float(intr_dict['cx']),
+                cy=float(intr_dict['cy']),
+                width=int(intr_dict.get('width', depth.shape[1])),
+                height=int(intr_dict.get('height', depth.shape[0])),
+            )
+        else:
+            raise ValueError('current frame missing rectified intrinsics')
+
+        calib = calibrate_ground_from_frame(
+            depth,
+            intr,
+            objects=result.get('objects') or (),
+            base_params=self.pipeline.params,
+            valid_mask=result.get('valid_mask'),
+        )
+        if not calib.get('ok'):
+            reason = str(calib.get('reason', 'unknown calibration error'))
+            self.get_logger().warning(f'ground calibration rejected (snapshot={saved}): {reason}')
+            return False, f'CALIB REJECTED: {reason}'
+
+        src_yaml = Path(self.arm_config['file'])
+        dst_yaml = resolve_safe_sync_target(src_yaml)
+        update_arm_vision_yaml(
+            src_yaml,
+            calib,
+            output_yaml=dst_yaml,
+            validator=load_arm_config,
+        )
+        _, new_params, _, _, _ = load_arm_config(dst_yaml)
+        self.pipeline.update_params(new_params)
+        self.arm_config['file'] = str(dst_yaml.resolve())
+
+        obj_summary = ', '.join(
+            f"#{o['index']}:h={o['h_gnd_mm']:.0f}mm/t={o['tilt_deg']:.1f}d"
+            for o in calib.get('verified_objects') or ()
+            if o.get('status') == 'ok' and o.get('h_gnd_mm') is not None
+        ) or 'no_objects'
+        self.get_logger().info(
+            f'ground calibrated & synced -> {dst_yaml} (snapshot={saved}): '
+            f'd={calib["d_mm"]:.1f}mm, Z={calib["nominal_ground_z_m"]:.4f}m, '
+            f'tilt={calib["camera_tilt_deg"]:.2f}deg, inlier={calib["inlier_ratio"] * 100:.1f}%, '
+            f'band={calib["ground_band_mm"]:.0f}mm, verified=[{obj_summary}]'
+        )
+        banner = (
+            f'CALIB OK -> {dst_yaml.name} | '
+            f'd={calib["d_mm"]:.0f}mm Z={calib["nominal_ground_z_m"]:.4f}m '
+            f'tilt={calib["camera_tilt_deg"]:.1f}d inlier={calib["inlier_ratio"] * 100:.0f}% '
+            f'({obj_summary})'
+        )
+        return True, banner
+
     def close(self) -> None:
         self.worker.close()
 
@@ -380,6 +452,9 @@ def run_window(node_factory, args=None) -> int:
     last_result_ref = None
     last_render_state = None
     last_render_at = 0.0
+    notice_msg = None
+    notice_color = (80, 230, 120)
+    notice_until = 0.0
 
     try:
         node = node_factory()
@@ -418,9 +493,11 @@ def run_window(node_factory, args=None) -> int:
             now = time.monotonic()
 
             if not headless:
+                active_notice = (notice_msg, notice_color) if (notice_msg and now < notice_until) else None
                 render_state = (
                     overlay, depth_visible, show_fit,
                     node.continuous, capturing, None if result is not None else problem,
+                    active_notice[0] if active_notice else None,
                 )
                 # 仅在帧更新、状态/显示开关变化或低频 FPS 栏刷新时重绘，避免空转重绘抢占 GIL。
                 need_redraw = (
@@ -434,13 +511,14 @@ def run_window(node_factory, args=None) -> int:
                         shown = np.zeros((480, 960, 3), np.uint8)
                         cv2.putText(shown, problem[:100], (20, 60),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2)
-                        cv2.putText(shown, 'Space/C: capture once | P: continuous | D: depth | M: mask | G: fit | Q/Esc: quit',
-                                    (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
+                        cv2.putText(shown, 'Space/C: cap | P: cont | D: dep | M: mask | G: fit | S: snap | B: calib | Q: quit',
+                                    (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (200, 200, 200), 1)
                     else:
                         shown = render_arm_result(
                             result, node.stats(now), overlay=overlay,
                             depth_visible=depth_visible, continuous=node.continuous,
                             capturing=capturing, show_fit=show_fit,
+                            notice=active_notice,
                         )
                     cv2.imshow('Gemini 336L Arm Vision', shown)
                     last_result_ref = result
@@ -474,8 +552,22 @@ def run_window(node_factory, args=None) -> int:
                             {'model': node.model, 'config': node.config, 'arm_config': node.arm_config},
                         )
                         node.get_logger().info(f'snapshot saved: {saved}')
+                        notice_msg = f'SNAPSHOT SAVED: {saved.name}'
+                        notice_color = (220, 220, 90)
+                        notice_until = time.monotonic() + 3.0
                     except (OSError, cv2.error) as exc:
                         node.get_logger().error(f'snapshot failed: {exc}')
+                if key in (ord('b'), ord('B')) and result is not None:
+                    try:
+                        ok_cal, msg_cal = node.calibrate_and_sync_yaml(result, shown)
+                        notice_msg = msg_cal
+                        notice_color = (80, 230, 120) if ok_cal else (80, 120, 255)
+                        notice_until = time.monotonic() + 6.0
+                    except Exception as exc:
+                        node.get_logger().error(f'ground calibration failed: {exc}')
+                        notice_msg = f'CALIB ERROR: {exc}'
+                        notice_color = (80, 120, 255)
+                        notice_until = time.monotonic() + 6.0
             else:
                 time.sleep(0.005)
 

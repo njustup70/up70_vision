@@ -190,8 +190,14 @@ class ArmPipeline:
         self.layout_cfg = dict(layout_cfg or {})
         self.rectifier = RgbdRectifier()
 
+    def update_params(self, params: OverheadParams) -> None:
+        """热更新几何参数（供现场一键标定桌面后即时生效，无需重启节点）。"""
+        params.validate()
+        self.params = params
+
     def __call__(self, job: dict) -> dict:
         """处理一次触发连拍（1~N 对 RGB-D 图对），返回吸盘目标定位、偏航角与可视化数据。"""
+        params = self.params
         pairs = job['pairs']
         ci = job['ci']
         di = job['di']
@@ -221,15 +227,15 @@ class ArmPipeline:
         valid_mask = valid_masks[rep_idx]
         fused_depth = temporal_median_depth(
             rect_depths,
-            min_valid_ratio=self.params.min_burst_valid_ratio,
-            min_depth_mm=self.params.min_depth_mm,
-            max_depth_mm=self.params.max_depth_mm,
+            min_valid_ratio=params.min_burst_valid_ratio,
+            min_depth_mm=params.min_depth_mm,
+            max_depth_mm=params.max_depth_mm,
         )
         t1 = time.monotonic()
 
         h, w = fused_depth.shape
         k = Intrinsics.from_camera_info(pinhole_k, w, h)
-        proposal_mode = self.params.proposal_mode
+        proposal_mode = params.proposal_mode
 
         yolo_consensus = []
         if proposal_mode in ('yolo_roi', 'hybrid') and self.detector is not None:
@@ -253,8 +259,8 @@ class ArmPipeline:
                 ])
             yolo_consensus = merge_burst_detections(
                 per_frame_dets,
-                suppress_iou_thresh=self.params.dedup_box_iou,
-                contain_thresh=self.params.dedup_box_contain,
+                suppress_iou_thresh=params.dedup_box_iou,
+                contain_thresh=params.dedup_box_contain,
             )
             for d in yolo_consensus:
                 d['proposal_source'] = 'yolo'
@@ -265,7 +271,7 @@ class ArmPipeline:
             k,
             [d['bbox_xyxy'] for d in yolo_consensus],
             valid_mask,
-            self.params,
+            params,
         )
 
         depth_warning = None
@@ -274,10 +280,10 @@ class ArmPipeline:
                 consensus = []
                 depth_warning = 'no_ground_plane_for_depth_proposal'
             else:
-                consensus = propose_depth_candidates(fused_depth, k, ground_plane, valid_mask, self.params)
+                consensus = propose_depth_candidates(fused_depth, k, ground_plane, valid_mask, params)
         elif proposal_mode == 'hybrid':
             depth_props = (
-                propose_depth_candidates(fused_depth, k, ground_plane, valid_mask, self.params)
+                propose_depth_candidates(fused_depth, k, ground_plane, valid_mask, params)
                 if ground_plane is not None
                 else []
             )
@@ -297,7 +303,7 @@ class ArmPipeline:
                 det['bbox_xyxy'],
                 valid_mask,
                 ground_plane,
-                self.params,
+                params,
                 seed_mask=det.get('seed_mask'),
                 roi_polygon=det.get('obb_xyxyxyxy'),
             )
@@ -307,7 +313,7 @@ class ArmPipeline:
             inner_square_px = None
             if meas['status'] == 'ok':
                 clearance = evaluate_suction_clearance(
-                    fused_depth, k, meas, valid_mask, self.params
+                    fused_depth, k, meas, valid_mask, params
                 )
                 mask_arg = build_inner_square_mask(
                     top_mask,
@@ -317,13 +323,13 @@ class ArmPipeline:
                     meas['plane_axes'],
                     meas['yaw_rad'],
                     meas['nominal_size_mm'],
-                    inner_scale=self.params.inner_mask_scale,
+                    inner_scale=params.inner_mask_scale,
                 )
                 inner_square_px = project_plane_square_px(
                     meas['center_mm'],
                     meas['plane_axes'],
                     meas['yaw_rad'],
-                    float(meas['nominal_size_mm']) * float(self.params.inner_mask_scale),
+                    float(meas['nominal_size_mm']) * float(params.inner_mask_scale),
                     k,
                 )
             if self.thresholds is not None:
@@ -392,7 +398,7 @@ class ArmPipeline:
 
         scene = classify_overhead_scene(
             objects,
-            self.params,
+            params,
             self.mapping,
             has_ground_plane=(ground_plane is not None),
         )
@@ -418,6 +424,15 @@ class ArmPipeline:
             'received': rep_pair.received,
             'image': rep_color,
             'depth': fused_depth,
+            'valid_mask': valid_mask,
+            'intrinsics': {
+                'fx': float(k.fx),
+                'fy': float(k.fy),
+                'cx': float(k.cx),
+                'cy': float(k.cy),
+                'width': int(k.width),
+                'height': int(k.height),
+            },
             'ci': ci,
             'di': di,
             'ground_plane': None if ground_plane is None else {
@@ -453,6 +468,7 @@ def save_arm_snapshot(root: Path, result: dict, shown: np.ndarray, metadata: dic
         **metadata,
         'pair': result['pair'],
         'burst_count': result['burst_count'],
+        'intrinsics': result.get('intrinsics'),
         'ground_plane': result['ground_plane'],
         'scene': result['scene'],
         'objects': clean_objs,
