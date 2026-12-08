@@ -1,0 +1,29 @@
+# Orbbec Gemini 336L 俯视机械臂视觉节点参数（由 rgbd_arm.launch.py 加载）。
+# 从仓库根目录启动时，weights 与 arm_config_file 均相对于仓库根目录解析。
+rgbd_arm_node:
+  ros__parameters:
+    color_topic: /camera/color/image_raw
+    depth_topic: /camera/depth/image_raw
+    color_info_topic: /camera/color/camera_info
+    depth_info_topic: /camera/depth/camera_info
+    output_topic: /rgbd_arm/targets
+    marker_topic: /rgbd_arm/markers
+    weights: models/yolov8n_arm_top_obb.onnx
+    model_type: obb
+    imgsz: 640
+    conf: 0.55
+    iou: 0.45
+    max_detections: 32
+    target_classes: [-1]
+    class_names: ['top']
+    arm_config_file: configs/arm_vision.yaml
+    sync_tolerance_ms: 15.0
+    sync_wait_ms: 60.0
+    queue_capacity: 12
+    # 命令触发拍照（/rgbd_arm/capture）一次连续采集并融合的帧数；静止场景多帧中值可明显压低深度噪声。
+    burst_frames: 5
+    capture_timeout_s: 3.0
+    start_continuous: false
+    headless: false
+    output_dir: output/arm_vision
+    max_runtime_s: 0.0

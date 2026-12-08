@@ -1,0 +1,54 @@
+# 初始观察位定格基线（2026-12-08）
+# 对应现场实测快照归档：output/arm_vision/initial_pose_baseline_20261208/
+# 若后续调参偏离，可直接将本目录下的 arm_vision.yaml / color_thresholds.yaml 拷回 configs/ 恢复。
+
+captured_at: "2026-12-08T11:52:26+08:00"
+description: "Gemini 336L 机械臂初始观察位地面平面与当前配置定格基线"
+
+model:
+  weights: "models/yolov8n_arm_top_obb.onnx"
+  sha256: "4f81ad4fea8da8277cdf6865c1fd486c9f0821d33e89a637c6691a6c41c29925"
+  model_type: "obb"
+  imgsz: 640
+  conf: 0.55
+  iou: 0.45
+
+ground_plane:
+  source: "ransac"
+  inlier_ratio: 0.910476
+  # 相机光学系（X右、Y下、Z前）下的单位地面法向（朝向相机侧 nz < 0）
+  normal: [-0.018035, -0.164931, -0.986140]
+  # 相机光心到地面的垂直距离（mm）
+  d_mm: 546.0057
+  # 相机光轴 (0, 0, z) 与地面交点深度 Z = -d_mm / nz（对应 arm_vision.yaml 的 nominal_ground_z_m）
+  nominal_ground_z_m: 0.5537
+  # 相机光轴相对地面法向的倾角（主要为俯仰角）
+  camera_tilt_deg: 9.55
+
+reference_targets_camera_frame:
+  - slot: "target_0"
+    position_side: "left"
+    physical_class: "top"
+    center_m: [-0.190258, -0.095154, 0.365118]
+    height_above_ground_m: 0.205074
+    geom_yaw_rad: 0.078540
+    tilt_deg: 2.95
+    edge_rms_mm: 1.77
+    extent_mm: [210.13, 210.01]
+    note: "实测红蓝对半，该帧因强光反光导致蓝区饱和度/色相偏离，颜色判为 unknown (R=0.40, B=0.04)"
+  - slot: "target_1"
+    position_side: "right"
+    physical_class: "top"
+    center_m: [0.214190, -0.058847, 0.350798]
+    height_above_ground_m: 0.205913
+    yaw_rad: 1.623156
+    geom_yaw_rad: 0.052360
+    color_layout: "split_blue_up"
+    tilt_deg: 1.15
+    edge_rms_mm: 1.31
+    extent_mm: [215.06, 206.21]
+
+frozen_config_files:
+  - "configs/presets/initial_pose/arm_vision.yaml"
+  - "configs/presets/initial_pose/color_thresholds.yaml"
+  - "configs/presets/initial_pose/rgbd_arm.yaml"

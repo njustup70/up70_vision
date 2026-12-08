@@ -26,8 +26,10 @@ overhead:
 
   # 相机到地面的兜底标称距离（m）与标称地面法向（光学系：X右、Y下、Z前）。
   # nominal_ground_z_m 为 0.0 表示优先使用背景最远层 RANSAC 拟合。
-  nominal_ground_z_m: 0.0
-  nominal_ground_normal: [0.0, 0.0, -1.0]
+  # 已定格为 2026-12-08 初始观察位实测地面平面（RANSAC 内点率 91.0%，d_mm=546.01 mm，
+  # 光轴交点 Z=-d/nz=553.68 mm，相机相对地面倾角约 9.55°）。
+  nominal_ground_z_m: 0.5537
+  nominal_ground_normal: [-0.018035, -0.164931, -0.986140]
   ground_band_mm: 90.0
   max_object_z_m: 2.0
 
